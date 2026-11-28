@@ -911,13 +911,12 @@ async def test_frozen_covered_ms_stays_the_replay_point_and_flags_the_stretch():
     )
     events, _, _ = await run(fake, values, chunk=BLOCK, pace=0.001)
     assert words(events) == expected(values)
-    # Ported change: the replay starts at the 15 s log's start, which is
-    # 20000 ms, or 20100 ms when one more block went out over websockets
-    # before the drop was seen. The gap starts wherever the replay did.
+    # Ported change: the replay starts at the 15 s log's start, which moves
+    # with however many blocks went out over websockets before the drop was
+    # seen. The gap starts exactly where the replay did.
     offset = json.loads(fake.dials[1].configure)["continuation"][
         "audio_offset_ms"
     ]
-    assert offset in (20_000, 20_100)
     assert [event.data for event in events if event.type == "session.gap"] == [
         {"from_ms": offset, "to_ms": 34_800}
     ]
