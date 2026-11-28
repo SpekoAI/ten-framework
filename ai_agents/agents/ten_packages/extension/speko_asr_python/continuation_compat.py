@@ -13,6 +13,7 @@ source as possible:
 - ``relay_error`` turns a relay ``error`` event into a ``GatewayError``.
 """
 
+import asyncio
 import enum
 import json
 import re
@@ -21,7 +22,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from websockets.asyncio.client import ClientConnection
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
+
+# The continuation module gives close() 1 s. websockets waits up to its own
+# close_timeout for the closing handshake, so a peer that never answers would
+# outlast that and be cancelled with the socket still open. Past this, the
+# transport is aborted instead.
+CLOSE_TIMEOUT_SECONDS = 0.5
 
 
 class WSMsgType(enum.Enum):
@@ -50,11 +57,17 @@ class ClientWebSocketResponse:
 
     def __init__(self, connection: ClientConnection) -> None:
         self._connection = connection
+        self._closed_here = False
+        self._send_failed = False
+        # Set when the peer ended the socket with a complete close handshake
+        # (ConnectionClosedOK) before this side closed it or failed a write.
+        self.clean_close = False
 
     async def send_bytes(self, data: bytes) -> None:
         try:
             await self._connection.send(data)
         except ConnectionClosed as error:
+            self._send_failed = True
             raise ConnectionResetError("Speko ASR socket closed") from error
 
     async def send_json(self, value: Any) -> None:
@@ -63,23 +76,49 @@ class ClientWebSocketResponse:
                 json.dumps(value, separators=(",", ":"))
             )
         except ConnectionClosed as error:
+            self._send_failed = True
             raise ConnectionResetError("Speko ASR socket closed") from error
 
     async def close(self) -> None:
-        await self._connection.close()
+        """Close within CLOSE_TIMEOUT_SECONDS; past it, or when cancelled,
+        abort the transport so the reader sees the socket end."""
+        self._closed_here = True
+        closing = asyncio.ensure_future(self._connection.close())
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(closing), CLOSE_TIMEOUT_SECONDS
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            self._abort()
+        except asyncio.CancelledError:
+            self._abort()
+            raise
+        except Exception:
+            self._abort()
+
+    def _abort(self) -> None:
+        transport = getattr(self._connection, "transport", None)
+        if transport is not None:
+            transport.abort()
 
     def __aiter__(self) -> AsyncIterator[WSMessage]:
         return self._messages()
 
     async def _messages(self) -> AsyncIterator[WSMessage]:
+        clean = True
         try:
             async for raw in self._connection:
                 if isinstance(raw, str):
                     yield WSMessage(WSMsgType.TEXT, raw)
                 else:
                     yield WSMessage(WSMsgType.BINARY, raw)
-        except ConnectionClosed:
+        except ConnectionClosedOK:
             pass
+        except ConnectionClosed:
+            clean = False
+        self.clean_close = (
+            clean and not self._closed_here and not self._send_failed
+        )
         # A clean or broken close alike ends the session's socket.
         yield WSMessage(WSMsgType.CLOSE, None)
 
@@ -123,8 +162,9 @@ def relay_error(payload: dict[str, Any]) -> GatewayError:
         r"[!-~]{1,256}", request_id
     ):
         request_id = ""
+    # Never the Router's own message: it is not ours to log.
     error = GatewayError(
-        str(value.get("message") or "Relay speech request failed"),
+        "Relay speech request failed",
         code=code,
         source="relay",
         request_id=request_id,

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -48,6 +49,12 @@ class SpekoRouterError(Exception):
             request_id=str(error.get("request_id", "")),
             hint=str(error.get("hint", "")),
         )
+
+
+class SpekoContinuationError(SpekoRouterError):
+    """A continuing session gave up continuing the stream. Its cause (even a
+    refused route) proves nothing about a fresh session, which classifies
+    its own handshake."""
 
 
 class SpekoCommitTimeout(SpekoRouterError):
@@ -121,9 +128,15 @@ def _session_error(error: GatewayError) -> SpekoRouterError:
     """A continuing session's failure: it could not continue the stream (its
     outage budget ran out or the Router refused), or it refused input."""
     code = error.code or "relay_error"
-    return SpekoRouterError(
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", code):
+        code = "relay_error"
+    if code == "retry_exhausted":
+        # The owner's own reconnect ceiling, raised from before_redial.
+        return SpekoRouterError(code, str(error), retryable=False)
+    # Not str(error): the session's message can quote a Router error code.
+    return SpekoContinuationError(
         code,
-        str(error),
+        f"Speko ASR stream could not be continued ({code})",
         retryable=code not in NEVER_RETRY_CODES,
         request_id=error.request_id,
     )
@@ -148,6 +161,7 @@ class SpekoASRClient:
         on_event: EventHandler,
         on_disconnect: DisconnectHandler,
         continuation: bool = False,
+        before_redial: Callable[[], Awaitable[None]] | None = None,
         sample_rate: int = 16000,
         channels: int = 1,
     ) -> None:
@@ -161,6 +175,10 @@ class SpekoASRClient:
         # Ask the Router to continue a dropped stream in a new session; used
         # only when its session.ready confirms continuation.
         self.continuation = continuation
+        # Awaited before every dial a continuing session makes: the owner's
+        # reconnect policy (backoff, attempt ceiling). Raising GatewayError
+        # with code retry_exhausted ends the stream.
+        self.before_redial = before_redial
         self.sample_rate = sample_rate
         self.channels = channels
 
@@ -184,6 +202,12 @@ class SpekoASRClient:
         # audio log into a new session when the socket drops.
         self._session: ContinuingSpeechSession | None = None
         self._early_answers: dict[str, None] = {}
+
+    @property
+    def continuing(self) -> bool:
+        """A continuing session owns the stream: its times are on one stream
+        timeline across drops and commits."""
+        return self._session is not None
 
     @property
     def is_ready(self) -> bool:
@@ -276,6 +300,8 @@ class SpekoASRClient:
         have started the request, DialCancelled when the stream was closed
         before the configure went out."""
         connection: ClientConnection | None = None
+        if self.before_redial is not None:
+            await self.before_redial()
 
         async def establish() -> tuple[ClientWebSocketResponse, dict]:
             nonlocal connection
@@ -429,18 +455,26 @@ class SpekoASRClient:
         """Send a commit through the continuing session, which keeps it in
         its log so a replay sends it again in its place."""
         assert self._session is not None
+        # Registered before the write: without commit ids the answer is the
+        # next final, which can arrive while the commit is being written.
+        pending = _PendingCommit(uuid.uuid4().hex, context)
+        self._pending_commits[pending.commit_id] = pending
         try:
             commit_id = await self._session.commit_audio()
-        except GatewayError as error:
-            raise _session_error(error) from error
-        if commit_id is None:
-            # The session does not echo ids: answers come in order.
-            pending = _PendingCommit(uuid.uuid4().hex, context)
-            self._pending_commits[pending.commit_id] = pending
+        except BaseException as error:
+            self._pending_commits.pop(pending.commit_id, None)
+            if isinstance(error, GatewayError):
+                raise _session_error(error) from error
+            raise
+        if commit_id is None or pending.answered.done():
+            # Answered in order (or already, by the next final).
             return pending
-        pending = _PendingCommit(commit_id, context)
+        # Answers carry the session's id: re-key the placeholder.
+        self._pending_commits.pop(pending.commit_id, None)
+        pending.commit_id = commit_id
         if commit_id in self._early_answers:
-            # Answered while the commit was being written.
+            # Its final was delivered, handler and all, while the commit
+            # was being written.
             del self._early_answers[commit_id]
             pending.answered.set_result(None)
         else:
@@ -525,6 +559,14 @@ class SpekoASRClient:
                     await self.on_event({"type": kind, "usage": self.usage})
                     break
                 else:
+                    if kind == "session.reconnecting":
+                        # The dropped socket is still the session's own here.
+                        # pylint: disable-next=protected-access
+                        dropped = session._ws
+                        data["clean"] = (
+                            data.get("cause") == "socket_closed"
+                            and getattr(dropped, "clean_close", False) is True
+                        )
                     if kind in {"session.continued", "session.restarted"}:
                         self.request_id = str(data.get("request_id", ""))
                         self.route = dict(data.get("route") or {})
@@ -542,13 +584,29 @@ class SpekoASRClient:
 
     async def _dispatch(self, event: dict[str, Any]) -> None:
         pending = None
-        if event.get("type") == "transcript.final":
+        final = event.get("type") == "transcript.final"
+        if final:
             pending = self._answered_commit(event)
             if pending is not None and pending.abandoned:
                 event = {**event, LATE_COMMIT_CONTEXT: pending.context}
         # Deliver before answering: the finalize must not complete
         # ahead of the final that answers it.
         await self.on_event(event)
+        commit_id = event.get("commit_id")
+        if (
+            final
+            and pending is None
+            and self._session is not None
+            and self._correlated
+            and commit_id is not None
+        ):
+            # Its commit() may have been writing it until now: answer it, or
+            # leave the answer for commit() to find, only once delivered.
+            pending = self._pending_commits.pop(str(commit_id), None)
+            if pending is None:
+                self._early_answers[str(commit_id)] = None
+                while len(self._early_answers) > MAX_EARLY_ANSWERS:
+                    del self._early_answers[next(iter(self._early_answers))]
         if pending is not None and not pending.answered.done():
             pending.answered.set_result(None)
 
@@ -576,13 +634,7 @@ class SpekoASRClient:
             if commit_id is None:
                 return None
             # An id that is not pending answers nothing here.
-            pending = self._pending_commits.pop(str(commit_id), None)
-            if pending is None and self._session is not None:
-                # Its commit() may still be writing it: let it find the answer.
-                self._early_answers[str(commit_id)] = None
-                while len(self._early_answers) > MAX_EARLY_ANSWERS:
-                    del self._early_answers[next(iter(self._early_answers))]
-            return pending
+            return self._pending_commits.pop(str(commit_id), None)
         if not self._pending_commits:
             return None
         return self._pending_commits.pop(next(iter(self._pending_commits)))
