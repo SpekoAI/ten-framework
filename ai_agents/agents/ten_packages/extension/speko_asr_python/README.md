@@ -19,6 +19,7 @@ your graph.
 | `params.options` | `{}` | Diarization, keywords, noise reduction, or namespaced provider options |
 | `params.buffer_duration_ms` | `5000` | Audio retained while disconnected, `0`–`30000`; `0` discards |
 | `params.max_reconnect_attempts` | `0` | Reconnect attempts before a fatal `retry_exhausted`; `0` retries until stop |
+| `params.continuation` | `true` | Continue a dropped stream in a new Router session instead of starting over (see [Stream continuation](#stream-continuation)) |
 
 The disconnected buffer is held in memory and is also capped at 10 MiB, which
 binds before 30 seconds at high sample rates or channel counts. When a frame
@@ -80,6 +81,47 @@ Each `session.ready` logs the Router `request_id` and the route, including its
 
 For an explicit route, set `routing` to
 `{"mode":"explicit","provider":"deepgram","model":"nova-3"}`.
+
+## Stream continuation
+
+With `params.continuation` on (the default), the first `session.configure`
+carries an empty `continuation` object. When the Router confirms it in
+`session.ready` (`"continuation": true`), a dropped socket no longer loses the
+audio sent during the outage. The extension keeps the last 15 seconds of
+audio and its commits in memory, opens a new session with
+`continuation: {of: <previous request_id>, audio_offset_ms: <replay point>}`,
+and replays the log from the replay point at no more than twice realtime. The
+Router puts the new session's timestamps on the same timeline, so results keep
+their places in TEN's audio timeline across the seam.
+
+The replay point and the seam follow the Speko gateway's Python client, whose
+continuation logic is vendored unchanged in `continuation.py`:
+`transcript.final.covered_ms` sets the replay point when the Router sends it.
+Without it, the replay starts where the last delivered timed final ended.
+Words the new session repeats are dropped by their times. A segment that
+crosses the edge of already delivered audio loses only words that exactly
+repeat the old ones. Finals without times are matched by text. Only finals
+that were actually emitted move the replay point.
+
+TEN sees no disconnect during a continuation: input keeps going to the replay
+log, the connection stays `connected`, and the drop, the new session and how
+much was replayed are logged. Where the seam cannot be proved, the extension
+sends one non-fatal `error` with `vendor_info.code` `session_gap`. That
+happens when audio fell out of the log, when the overlap could not be matched,
+or when `covered_ms` lay behind delivered finals. The message gives the span
+of user audio whose words may be missing or repeated, and the stream goes on.
+An `error` is the only TEN ASR message that reaches the graph without
+changing the transcript or the connection state. A log line alone would hide
+a transcript that may be wrong.
+
+A commit whose own audio fell out of the log is answered with an empty final,
+which completes its finalize and is logged. Each continuation tries at most
+three times within 30 seconds without a session. If that fails, the extension
+reports the failure and falls back to the reconnect loop below, starting a
+fresh session. The log is bounded by time, and input that runs more than 45
+seconds ahead of delivery ends the session the same way. Routers that do not
+confirm continuation, and `params.continuation: false`, keep the plain
+reconnect behaviour.
 
 
 ## Testing
