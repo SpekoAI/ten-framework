@@ -6,6 +6,7 @@
 import asyncio
 import copy
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -33,12 +34,25 @@ from .client import (
     LATE_COMMIT_CONTEXT,
     SpekoASRClient,
     SpekoCommitTimeout,
+    SpekoContinuationError,
     SpekoRouterError,
 )
+from .continuation_compat import GatewayError
 from .config import SpekoASRConfig, safe_error, safe_url
 
 # Disconnected audio stays in memory; bound it for high-rate input.
 MAX_BUFFER_BYTES = 10 * 1024 * 1024
+# Router-supplied identifiers are logged only when they look like one.
+_SAFE_FIELD = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
+
+
+def _safe_field(value: Any) -> str:
+    text = str(value) if value is not None else ""
+    if not text:
+        return ""
+    return text if _SAFE_FIELD.fullmatch(text) else "invalid"
+
+
 FATAL_ROUTER_CODES = frozenset(
     {
         "authentication_failed",
@@ -198,6 +212,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 on_event=on_event,
                 on_disconnect=on_disconnect,
                 continuation=self.config.continuation,
+                before_redial=self._before_redial,
                 sample_rate=self.config.sample_rate,
                 channels=self.config.channels,
             )
@@ -465,6 +480,25 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 self._permanent_error, ModuleErrorCode.FATAL_ERROR
             )
 
+    async def _before_redial(self) -> None:
+        """The reconnect policy for a continuing session's own redials: the
+        same attempt count, backoff and ceiling as _reconnect, so continuing
+        and starting over share one budget. A successful continuation resets
+        the count like a session.ready."""
+        limit = self.config.max_reconnect_attempts if self.config else 0
+        if limit and self._reconnect_attempts >= limit:
+            raise GatewayError(
+                "Speko ASR reconnect attempts exhausted",
+                code="retry_exhausted",
+                retryable=False,
+            )
+        await asyncio.sleep(
+            self.RECONNECT_DELAYS[
+                min(self._reconnect_attempts, len(self.RECONNECT_DELAYS) - 1)
+            ]
+        )
+        self._reconnect_attempts += 1
+
     @override
     async def send_audio(
         self, frame: AudioFrame, session_id: str | None
@@ -569,7 +603,14 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                     # Audio is sent only under the I/O lock, held since before
                     # the commit: this is the audio sent before the commit,
                     # however long the answer took.
-                    self._commit_boundary_ms = self._vendor_audio_duration()
+                    # A continuing session keeps one stream timeline across
+                    # commits and replays: the clock-restart check is for
+                    # plain sessions only.
+                    self._commit_boundary_ms = (
+                        None
+                        if client.continuing is True
+                        else self._vendor_audio_duration()
+                    )
                     self._total_audio_bytes = 0
                     self._final_cursor_ms = max(
                         self._final_cursor_ms,
@@ -668,11 +709,11 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             self._reconnect_attempts = 0
             self.ten_env.log_info(
                 "Speko ASR session.ready: "
-                f"request_id={event.get('request_id', '')} "
-                f"route={self._route.get('provider', '')}/"
-                f"{self._route.get('model', '')} "
-                f"region={self._route.get('region', '')} "
-                f"attempt_id={self._route.get('attempt_id', '')}",
+                f"request_id={_safe_field(event.get('request_id'))} "
+                f"route={_safe_field(self._route.get('provider'))}/"
+                f"{_safe_field(self._route.get('model'))} "
+                f"region={_safe_field(self._route.get('region'))} "
+                f"attempt_id={_safe_field(self._route.get('attempt_id'))}",
                 category=LOG_CATEGORY_KEY_POINT,
             )
             # Requeue in order through the base consumer, which reads metadata
@@ -712,7 +753,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 # audio fell out of the replay log, or the session ended).
                 self.ten_env.log_warn(
                     "Speko ASR commit was not answered: "
-                    f"{event.get('commit_failed')}",
+                    f"{_safe_field(event.get('commit_failed'))}",
                     category=LOG_CATEGORY_VENDOR,
                 )
             await self._send_transcript(
@@ -721,21 +762,32 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         elif event_type == "session.reconnecting":
             # The stream continues in a new session; input keeps going to its
             # replay log, so TEN sees no disconnect.
+            cause = _safe_field(event.get("cause")) or "socket_closed"
             self.ten_env.log_warn(
                 "Speko ASR stream dropped, continuing in a new session: "
-                f"cause={event.get('cause', '')}",
+                f"cause={cause}",
                 category=LOG_CATEGORY_KEY_POINT,
             )
+            if event.get("clean") is not True:
+                # A failure, not a completed close handshake: TEN's rules
+                # want a non-fatal error even though the stream recovers.
+                await self._report_router_error(
+                    SpekoRouterError(
+                        cause,
+                        "Speko ASR stream dropped; continuing in a new session",
+                        retryable=True,
+                    ),
+                    ModuleErrorCode.NON_FATAL_ERROR,
+                )
         elif event_type in {"session.continued", "session.restarted"}:
             self._route = dict(event.get("route") or {})
-            # Replayed audio lies before the last commit: the first segment
-            # after the seam is no sign of a provider clock restarted there.
+            self._reconnect_attempts = 0
             self._commit_boundary_ms = None
             self.ten_env.log_info(
                 f"Speko ASR {event_type}: "
-                f"request_id={event.get('request_id', '')} "
-                f"route={self._route.get('provider', '')}/"
-                f"{self._route.get('model', '')} "
+                f"request_id={_safe_field(event.get('request_id'))} "
+                f"route={_safe_field(self._route.get('provider'))}/"
+                f"{_safe_field(self._route.get('model'))} "
                 f"replayed_ms={event.get('replayed_ms', 0)} "
                 f"exact={event.get('exact', False)}",
                 category=LOG_CATEGORY_KEY_POINT,
@@ -887,7 +939,8 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         self, error: SpekoRouterError, code: ModuleErrorCode
     ) -> None:
         self.ten_env.log_error(
-            f"vendor_error: code={error.code}, message={safe_error(error)}",
+            f"vendor_error: code={_safe_field(error.code)}, "
+            f"message={safe_error(error)}",
             category=LOG_CATEGORY_VENDOR,
         )
         await self.send_asr_error(
@@ -963,6 +1016,10 @@ class SpekoASRExtension(AsyncASRBaseExtension):
     def _module_error_code(
         error: SpekoRouterError, *, setup: bool = False
     ) -> ModuleErrorCode:
+        if isinstance(error, SpekoContinuationError):
+            # A refused continuation says nothing of a fresh session, whose
+            # own handshake is classified when it is tried.
+            return ModuleErrorCode.NON_FATAL_ERROR
         # A handshake/configuration rejection the Router marks non-retryable
         # would fail the same way on every reconnect.
         if error.code in FATAL_ROUTER_CODES or (setup and not error.retryable):
@@ -979,5 +1036,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
 
     def _vendor_info(self, error: SpekoRouterError) -> ModuleErrorVendorInfo:
         return ModuleErrorVendorInfo(
-            vendor=self.vendor(), code=error.code, message=safe_error(error)
+            vendor=self.vendor(),
+            code=_safe_field(error.code),
+            message=safe_error(error),
         )

@@ -11,6 +11,7 @@ from ten_runtime import Data
 
 from speko_asr_python.config import SpekoASRConfig
 from speko_asr_python.extension import SpekoASRExtension
+import test_continuation
 from test_continuation import BLOCK, BLOCK_MS, FakeRelay, block, relay
 
 VALUES = list(range(1, 41))  # 4 s, 40 distinct words
@@ -160,3 +161,167 @@ async def test_continuation_off_starts_a_plain_session_as_before():
         status["current"]
         for status in payloads(events, "connection_status_changed")
     ]
+
+
+async def wait_until(predicate, seconds=10.0):
+    for _ in range(int(seconds / 0.02)):
+        if predicate():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("condition not reached")
+
+
+def drop_at_15(conn, event, info):
+    return conn == 0 and event == "bytes" and info == 15 * BLOCK
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuing", [True, False])
+async def test_the_clock_restart_check_is_for_plain_sessions_only(continuing):
+    ext, events = extension("https://router.speko.dev")
+    ext.client = MagicMock(
+        is_ready=True,
+        continuing=continuing,
+        send_audio=AsyncMock(),
+        commit=AsyncMock(),
+        close=AsyncMock(),
+    )
+    assert await ext.send_audio(frame(bytes(32000)), "s")
+    await ext.finalize("s")
+    # A replayed segment from before the commit (200-300 ms). On a plain
+    # session it means the provider clock restarted at the commit (1000 ms);
+    # a continuing session's times are on one stream timeline.
+    await ext._on_router_event(
+        {
+            "type": "transcript.final",
+            "text": "w",
+            "segments": [{"text": "w", "start_ms": 200, "end_ms": 300}],
+        }
+    )
+    (result,) = payloads(events, "asr_result")
+    assert result["words"][0]["start_ms"] == (200 if continuing else 1000)
+
+
+@pytest.mark.asyncio
+async def test_redials_share_the_reconnect_ceiling_and_backoff():
+    dial_times = []
+
+    def refuse(index):
+        dial_times.append(asyncio.get_running_loop().time())
+        if index == 0:
+            return None
+        return {"code": "provider_unavailable", "retryable": True}
+
+    fake = FakeRelay(drop=drop_at_15, refuse=refuse)
+    async with relay(fake) as origin:
+        ext, events = extension(origin, max_reconnect_attempts=2)
+        ext.RECONNECT_DELAYS = (0.1, 0.3)
+        await ext.start_connection()
+        for value in VALUES[:20]:
+            await ext.send_audio(frame(block(value)), "s")
+            await asyncio.sleep(0.005)
+        await wait_until(lambda: ext._permanent_error is not None)
+        await asyncio.sleep(0.3)
+        await ext.stop_connection()
+    # The first session, then exactly the ceiling's two redials.
+    assert len(fake.dials) == 3
+    # The backoff schedule, not a fixed retry delay: 0.3 s before the second.
+    assert dial_times[2] - dial_times[1] >= 0.3
+    fatal = [
+        error
+        for error in payloads(events, "error")
+        if error["code"] == int(ModuleErrorCode.FATAL_ERROR.value)
+    ]
+    assert [error["vendor_info"]["code"] for error in fatal] == [
+        "retry_exhausted"
+    ]
+
+
+class AbortingResponse(test_continuation._WebSocketResponse):
+    """Drops the TCP connection without a close frame."""
+
+    async def close(self):
+        self._connection.transport.abort()
+
+
+@pytest.mark.asyncio
+async def test_an_abnormal_drop_that_recovers_is_one_non_fatal_error(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        test_continuation.web, "WebSocketResponse", AbortingResponse
+    )
+    fake = FakeRelay(drop=drop_at_15)
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        await ext.start_connection()
+        await stream(ext, VALUES)
+        await ext.stop_connection()
+    assert final_words(events) == [f"w{value}" for value in VALUES]
+    errors = payloads(events, "error")
+    assert [
+        (error["code"], error["vendor_info"]["code"]) for error in errors
+    ] == [(int(ModuleErrorCode.NON_FATAL_ERROR.value), "socket_closed")]
+    assert "disconnected" not in [
+        status["current"]
+        for status in payloads(events, "connection_status_changed")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_continuation_leaves_the_fresh_session_to_decide():
+    fake = FakeRelay(
+        drop=drop_at_15,
+        refuse=lambda index: (
+            {"code": "route_not_found", "retryable": False}
+            if index == 1
+            else None
+        ),
+    )
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        ext.RECONNECT_DELAYS = (0.05,)
+        await ext.start_connection()
+        for value in VALUES[:20]:
+            await ext.send_audio(frame(block(value)), "s")
+            await asyncio.sleep(0.005)
+        await wait_until(lambda: len(fake.dials) >= 3 and ext.is_connected())
+        await ext.stop_connection()
+    assert ext._permanent_error is None
+    errors = payloads(events, "error")
+    assert [error["code"] for error in errors] == [
+        int(ModuleErrorCode.NON_FATAL_ERROR.value)
+    ]
+    assert errors[0]["vendor_info"]["code"] == "route_not_found"
+    # A fresh session, not another continuation.
+    assert json.loads(fake.dials[2].configure)["continuation"] == {}
+
+
+@pytest.mark.asyncio
+async def test_router_fields_are_sanitized_before_logging():
+    ext, events = extension("https://router.speko.dev")
+    ext.client = MagicMock(is_ready=True)
+    await ext._on_router_event(
+        {"type": "session.reconnecting", "cause": "bad\nSECRET-MARK"}
+    )
+    await ext._on_router_event(
+        {
+            "type": "session.continued",
+            "request_id": "req SECRET-MARK",
+            "route": {"provider": "p\nSECRET-MARK", "model": "m"},
+            "replayed_ms": 0,
+        }
+    )
+    logged = [
+        str(call.args[0])
+        for method in (
+            ext.ten_env.log_info,
+            ext.ten_env.log_warn,
+            ext.ten_env.log_error,
+        )
+        for call in method.call_args_list
+    ]
+    assert logged and not any("SECRET-MARK" in line for line in logged)
+    (error,) = payloads(events, "error")
+    assert "SECRET-MARK" not in json.dumps(error)
+    assert error["vendor_info"]["code"] == "invalid"

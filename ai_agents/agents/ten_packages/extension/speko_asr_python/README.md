@@ -105,7 +105,10 @@ that were actually emitted move the replay point.
 
 TEN sees no disconnect during a continuation: input keeps going to the replay
 log, the connection stays `connected`, and the drop, the new session and how
-much was replayed are logged. Where the seam cannot be proved, the extension
+much was replayed are logged. A drop that is not a completed close handshake
+(an abnormal close, a socket error, or a retryable Router error) still sends
+one non-fatal `error` with the cause as `vendor_info.code`, even when the
+stream recovers. A clean close sends none. Where the seam cannot be proved, the extension
 sends one non-fatal `error` with `vendor_info.code` `session_gap`. That
 happens when audio fell out of the log, when the overlap could not be matched,
 or when `covered_ms` lay behind delivered finals. The message gives the span
@@ -115,10 +118,17 @@ changing the transcript or the connection state. A log line alone would hide
 a transcript that may be wrong.
 
 A commit whose own audio fell out of the log is answered with an empty final,
-which completes its finalize and is logged. Each continuation tries at most
-three times within 30 seconds without a session. If that fails, the extension
-reports the failure and falls back to the reconnect loop below, starting a
-fresh session. The log is bounded by time, and input that runs more than 45
+which completes its finalize and is logged. Every redial of a continuation
+uses the reconnect policy below: the same attempt count, the same backoff and
+the same `max_reconnect_attempts` ceiling, which ends in one fatal
+`retry_exhausted`. A successful continuation resets the count. Each
+continuation also stops after three attempts or 30 seconds without a session.
+It then reports a non-fatal error and falls back to the reconnect loop, which
+starts a fresh session. A refused continuation is never fatal by itself, even
+for a route error: the fresh session's handshake decides. Router-supplied
+codes, ids and route names are logged only when they look like identifiers.
+The clock-restart check below applies to plain sessions only, since a
+continuing session keeps one timeline across commits and replays. The log is bounded by time, and input that runs more than 45
 seconds ahead of delivery ends the session the same way. Routers that do not
 confirm continuation, and `params.continuation: false`, keep the plain
 reconnect behaviour.
