@@ -7,7 +7,15 @@ from urllib.parse import urlparse, urlunparse
 
 import websockets
 from websockets.asyncio.client import ClientConnection
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import InvalidStatus, WebSocketException
+
+from .continuation import (
+    ContinuingSpeechSession,
+    DialCancelled,
+    DialRefused,
+    DialUnknown,
+)
+from .continuation_compat import ClientWebSocketResponse, GatewayError
 
 EventHandler = Callable[[dict[str, Any]], Awaitable[None]]
 DisconnectHandler = Callable[["SpekoRouterError | None"], Awaitable[None]]
@@ -50,6 +58,20 @@ class SpekoCommitTimeout(SpekoRouterError):
 # (timeout); holds the context that caller passed to commit().
 LATE_COMMIT_CONTEXT = "speko_late_commit_context"
 
+# Router errors a new session cannot fix (the continuation module's own list).
+NEVER_RETRY_CODES = frozenset(
+    {
+        "invalid_request",
+        "authentication_failed",
+        "insufficient_credit",
+        "budget_exhausted",
+    }
+)
+
+# Commit answers that arrived before commit() learned their id, kept so that
+# commit() still sees them. More than this many means nobody is asking.
+MAX_EARLY_ANSWERS = 64
+
 # Timed-out commits kept for a late answer. One more means the Router has
 # stopped answering: that timeout resets the session instead.
 MAX_ABANDONED_COMMITS = 3
@@ -71,6 +93,42 @@ class _PendingCommit:
         self.abandoned = False
 
 
+def _upgrade_error(error: InvalidStatus) -> SpekoRouterError:
+    """A refused WebSocket upgrade as a SpekoRouterError."""
+    try:
+        event = json.loads(error.response.body)
+    except (ValueError, TypeError):
+        event = {}
+    if isinstance(event, dict) and isinstance(event.get("error"), dict):
+        return SpekoRouterError.from_event(event)
+    status = error.response.status_code
+    code = {
+        400: "invalid_request",
+        401: "authentication_failed",
+        403: "authentication_failed",
+        402: "insufficient_credit",
+        404: "route_not_found",
+        429: "rate_limited",
+    }.get(status, "relay_error")
+    return SpekoRouterError(
+        code,
+        f"Speko Router WebSocket upgrade failed ({status})",
+        retryable=status >= 500 or status == 429,
+    )
+
+
+def _session_error(error: GatewayError) -> SpekoRouterError:
+    """A continuing session's failure: it could not continue the stream (its
+    outage budget ran out or the Router refused), or it refused input."""
+    code = error.code or "relay_error"
+    return SpekoRouterError(
+        code,
+        str(error),
+        retryable=code not in NEVER_RETRY_CODES,
+        request_id=error.request_id,
+    )
+
+
 def websocket_url(base_url: str, path: str) -> str:
     parsed = urlparse(base_url)
     scheme = {"https": "wss", "http": "ws"}.get(parsed.scheme, parsed.scheme)
@@ -89,6 +147,9 @@ class SpekoASRClient:
         finalize_timeout_sec: float,
         on_event: EventHandler,
         on_disconnect: DisconnectHandler,
+        continuation: bool = False,
+        sample_rate: int = 16000,
+        channels: int = 1,
     ) -> None:
         self.api_key = api_key
         self.url = websocket_url(base_url, "/v1/stt/stream")
@@ -97,6 +158,11 @@ class SpekoASRClient:
         self.finalize_timeout_sec = finalize_timeout_sec
         self.on_event = on_event
         self.on_disconnect = on_disconnect
+        # Ask the Router to continue a dropped stream in a new session; used
+        # only when its session.ready confirms continuation.
+        self.continuation = continuation
+        self.sample_rate = sample_rate
+        self.channels = channels
 
         self.request_id = ""
         self.route: dict[str, Any] = {}
@@ -114,6 +180,10 @@ class SpekoASRClient:
         self._audio_since_commit = False
         self._ready = False
         self._closing = False
+        # Set while a continuing session owns the stream: it replays its
+        # audio log into a new session when the socket drops.
+        self._session: ContinuingSpeechSession | None = None
+        self._early_answers: dict[str, None] = {}
 
     @property
     def is_ready(self) -> bool:
@@ -124,18 +194,14 @@ class SpekoASRClient:
             return
 
         self._closing = False
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Idempotency-Key": uuid.uuid4().hex,
-        }
+        configure = dict(self.configure)
+        if self.continuation:
+            # An empty continuation asks the Router to confirm it supports
+            # continuing this stream later.
+            configure["continuation"] = {}
         try:
-            self._ws = await websockets.connect(
-                self.url,
-                additional_headers=headers,
-                open_timeout=self.ready_timeout_sec,
-                close_timeout=2.0,
-            )
-            configure_frame = json.dumps(self.configure, separators=(",", ":"))
+            self._ws = await self._open_socket(uuid.uuid4().hex)
+            configure_frame = json.dumps(configure, separators=(",", ":"))
             await self._ws.send(configure_frame)
             raw = await asyncio.wait_for(
                 self._ws.recv(), timeout=self.ready_timeout_sec
@@ -152,35 +218,124 @@ class SpekoASRClient:
             self.request_id = str(event.get("request_id", ""))
             self.route = dict(event.get("route", {}))
             self._pending_commits.clear()
+            self._early_answers.clear()
             self._correlated = event.get("commit_ids") is True
             self._audio_since_commit = False
+            self._session = None
+            if self.continuation and event.get("continuation") is True:
+                self._session = self._continuing_session(event)
             self._ready = True
             await self.on_event(event)
-            self._listener_task = asyncio.create_task(self._listen())
+            if self._session is not None:
+                self._listener_task = asyncio.create_task(
+                    self._listen_continuing(self._session)
+                )
+            else:
+                self._listener_task = asyncio.create_task(self._listen())
         except InvalidStatus as error:
             await self._close_socket()
-            try:
-                event = json.loads(error.response.body)
-            except (ValueError, TypeError):
-                event = {}
-            if isinstance(event, dict) and isinstance(event.get("error"), dict):
-                raise SpekoRouterError.from_event(event) from error
-            status = error.response.status_code
-            code = {
-                400: "invalid_request",
-                401: "authentication_failed",
-                403: "authentication_failed",
-                402: "insufficient_credit",
-                404: "route_not_found",
-                429: "rate_limited",
-            }.get(status, "relay_error")
-            raise SpekoRouterError(
-                code,
-                f"Speko Router WebSocket upgrade failed ({status})",
-                retryable=status >= 500 or status == 429,
-            ) from error
+            raise _upgrade_error(error) from error
         except (Exception, asyncio.CancelledError):
             await self._close_socket()
+            raise
+
+    async def _open_socket(self, idempotency_key: str) -> ClientConnection:
+        return await websockets.connect(
+            self.url,
+            additional_headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Idempotency-Key": idempotency_key,
+            },
+            open_timeout=self.ready_timeout_sec,
+            close_timeout=2.0,
+        )
+
+    def _continuing_session(
+        self, ready: dict[str, Any]
+    ) -> ContinuingSpeechSession:
+        assert self._ws is not None
+        route = ready.get("route")
+        return ContinuingSpeechSession(
+            dial=self._dial,
+            configure=dict(self.configure),
+            websocket=ClientWebSocketResponse(self._ws),
+            ready=ready,
+            metadata={
+                "request_id": str(ready.get("request_id", "")),
+                "route": dict(route) if isinstance(route, dict) else {},
+            },
+            sample_rate=self.sample_rate,
+            channels=self.channels,
+        )
+
+    async def _dial(
+        self, configure: str, key: str, cancelled: Callable[[], bool]
+    ) -> tuple[ClientWebSocketResponse, dict[str, Any]]:
+        """Open the next session for a continuing stream: DialRefused when
+        the Router answered with an error, DialUnknown when it may or may not
+        have started the request, DialCancelled when the stream was closed
+        before the configure went out."""
+        connection: ClientConnection | None = None
+
+        async def establish() -> tuple[ClientWebSocketResponse, dict]:
+            nonlocal connection
+            connection = await self._open_socket(key)
+            if cancelled():
+                # No configure went out, so no session started.
+                raise DialCancelled()
+            await connection.send(configure)
+            raw = await connection.recv()
+            if not isinstance(raw, str):
+                raise DialUnknown()
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                raise DialUnknown() from None
+            if not isinstance(event, dict):
+                raise DialUnknown()
+            if event.get("type") == "error":
+                error = event.get("error")
+                error = error if isinstance(error, dict) else {}
+                raise DialRefused(
+                    str(error.get("code") or ""), error.get("retryable") is True
+                )
+            if (
+                event.get("type") != "session.ready"
+                or not isinstance(event.get("request_id"), str)
+                or not event["request_id"]
+            ):
+                raise GatewayError(
+                    "Expected session.ready from Speko Router", retryable=False
+                )
+            if not isinstance(event.get("route"), dict):
+                event["route"] = {}
+            return ClientWebSocketResponse(connection), event
+
+        try:
+            return await asyncio.wait_for(establish(), self.ready_timeout_sec)
+        except BaseException as error:
+            if connection is not None:
+                try:
+                    await connection.close()
+                except Exception:
+                    pass
+            if isinstance(error, InvalidStatus):
+                refusal = _upgrade_error(error)
+                if refusal.code == "relay_error" and refusal.retryable:
+                    # A 5xx without a Router envelope proves nothing about
+                    # the request behind it.
+                    raise DialUnknown() from None
+                raise DialRefused(refusal.code, refusal.retryable) from None
+            if isinstance(
+                error,
+                (
+                    OSError,
+                    asyncio.TimeoutError,
+                    TimeoutError,
+                    WebSocketException,
+                ),
+            ):
+                raise DialUnknown() from None
             raise
 
     async def send_audio(self, audio: bytes) -> None:
@@ -188,7 +343,13 @@ class SpekoASRClient:
             raise SpekoRouterError(
                 "relay_error", "Speko ASR session is not ready", retryable=True
             )
-        await self._ws.send(audio)
+        if self._session is not None:
+            try:
+                await self._session.send_audio(audio)
+            except GatewayError as error:
+                raise _session_error(error) from error
+        else:
+            await self._ws.send(audio)
         if audio:
             self._audio_since_commit = True
 
@@ -211,19 +372,25 @@ class SpekoASRClient:
             )
         if not self._audio_since_commit:
             return
-        pending = _PendingCommit(uuid.uuid4().hex, context)
-        self._pending_commits[pending.commit_id] = pending
-        try:
-            await self._ws.send(
-                json.dumps(
-                    {"type": "input.commit", "commit_id": pending.commit_id},
-                    separators=(",", ":"),
+        if self._session is not None:
+            pending = await self._commit_continuing(context)
+        else:
+            pending = _PendingCommit(uuid.uuid4().hex, context)
+            self._pending_commits[pending.commit_id] = pending
+            try:
+                await self._ws.send(
+                    json.dumps(
+                        {
+                            "type": "input.commit",
+                            "commit_id": pending.commit_id,
+                        },
+                        separators=(",", ":"),
+                    )
                 )
-            )
-        except BaseException:
-            # Never sent, so the Router owes it no answer.
-            del self._pending_commits[pending.commit_id]
-            raise
+            except BaseException:
+                # Never sent, so the Router owes it no answer.
+                del self._pending_commits[pending.commit_id]
+                raise
         self._audio_since_commit = False
         try:
             await asyncio.wait_for(
@@ -258,9 +425,37 @@ class SpekoASRClient:
             pending.abandoned = True
             raise
 
+    async def _commit_continuing(self, context: Any) -> _PendingCommit:
+        """Send a commit through the continuing session, which keeps it in
+        its log so a replay sends it again in its place."""
+        assert self._session is not None
+        try:
+            commit_id = await self._session.commit_audio()
+        except GatewayError as error:
+            raise _session_error(error) from error
+        if commit_id is None:
+            # The session does not echo ids: answers come in order.
+            pending = _PendingCommit(uuid.uuid4().hex, context)
+            self._pending_commits[pending.commit_id] = pending
+            return pending
+        pending = _PendingCommit(commit_id, context)
+        if commit_id in self._early_answers:
+            # Answered while the commit was being written.
+            del self._early_answers[commit_id]
+            pending.answered.set_result(None)
+        else:
+            self._pending_commits[commit_id] = pending
+        return pending
+
     async def close(self, *, drain: bool = True) -> None:
         self._closing = True
-        if self._ws is not None and self._ready:
+        if self._session is not None:
+            try:
+                # Once a replay has caught up, so the last audio is answered.
+                await self._session.finish()
+            except Exception:
+                pass
+        elif self._ws is not None and self._ready:
             try:
                 await self._ws.send('{"type":"session.close"}')
             except Exception:
@@ -301,36 +496,78 @@ class SpekoASRClient:
                     await self.on_event(event)
                     break
 
-                pending = None
-                if event_type == "transcript.final":
-                    pending = self._answered_commit(event)
-                    if pending is not None and pending.abandoned:
-                        event = {**event, LATE_COMMIT_CONTEXT: pending.context}
-                # Deliver before answering: the finalize must not complete
-                # ahead of the final that answers it.
-                await self.on_event(event)
-                if pending is not None and not pending.answered.done():
-                    pending.answered.set_result(None)
+                await self._dispatch(event)
         except SpekoRouterError as caught:
             error = caught
         except Exception as caught:  # pragma: no cover - transport-specific
             error = SpekoRouterError("relay_error", str(caught), retryable=True)
         finally:
-            self._ready = False
-            pending_commits = list(self._pending_commits.values())
-            self._pending_commits.clear()
-            for pending in pending_commits:
-                if not pending.answered.done():
-                    pending.answered.set_exception(
-                        error
-                        or SpekoRouterError(
-                            "relay_error",
-                            "Speko ASR session closed before final transcript",
-                            retryable=True,
-                        )
+            await self._end(error)
+
+    async def _listen_continuing(
+        self, session: ContinuingSpeechSession
+    ) -> None:
+        """Read a continuing session. Its drops never reach here: it opens
+        the next session itself and says so with session.reconnecting,
+        session.continued or session.restarted, and session.gap."""
+        error: SpekoRouterError | None = None
+        try:
+            async for item in session.events():
+                kind, data = item.type, dict(item.data)
+                if kind == "usage.progress":
+                    self.usage = data
+                    await self._dispatch(
+                        {"type": "usage.updated", "usage": data}
                     )
-            if not self._closing or error is not None:
-                await self.on_disconnect(error)
+                elif kind == "usage.reported":
+                    self.usage = data
+                elif kind == "session.closed":
+                    await self.on_event({"type": kind, "usage": self.usage})
+                    break
+                else:
+                    if kind in {"session.continued", "session.restarted"}:
+                        self.request_id = str(data.get("request_id", ""))
+                        self.route = dict(data.get("route") or {})
+                        # pylint: disable-next=protected-access
+                        self._correlated = session._commit_ids
+                    await self._dispatch({"type": kind, **data})
+        except GatewayError as caught:
+            error = _session_error(caught)
+        except SpekoRouterError as caught:
+            error = caught
+        except Exception as caught:  # pragma: no cover - transport-specific
+            error = SpekoRouterError("relay_error", str(caught), retryable=True)
+        finally:
+            await self._end(error)
+
+    async def _dispatch(self, event: dict[str, Any]) -> None:
+        pending = None
+        if event.get("type") == "transcript.final":
+            pending = self._answered_commit(event)
+            if pending is not None and pending.abandoned:
+                event = {**event, LATE_COMMIT_CONTEXT: pending.context}
+        # Deliver before answering: the finalize must not complete
+        # ahead of the final that answers it.
+        await self.on_event(event)
+        if pending is not None and not pending.answered.done():
+            pending.answered.set_result(None)
+
+    async def _end(self, error: "SpekoRouterError | None") -> None:
+        self._ready = False
+        pending_commits = list(self._pending_commits.values())
+        self._pending_commits.clear()
+        for pending in pending_commits:
+            if not pending.answered.done():
+                pending.answered.set_exception(
+                    error
+                    or SpekoRouterError(
+                        "relay_error",
+                        "Speko ASR session closed before final transcript",
+                        retryable=True,
+                    )
+                )
+        if not self._closing or error is not None:
+            await self.on_disconnect(error)
 
     def _answered_commit(self, event: dict[str, Any]) -> _PendingCommit | None:
         """The commit this final answers, or None for the provider's own."""
@@ -339,7 +576,13 @@ class SpekoASRClient:
             if commit_id is None:
                 return None
             # An id that is not pending answers nothing here.
-            return self._pending_commits.pop(str(commit_id), None)
+            pending = self._pending_commits.pop(str(commit_id), None)
+            if pending is None and self._session is not None:
+                # Its commit() may still be writing it: let it find the answer.
+                self._early_answers[str(commit_id)] = None
+                while len(self._early_answers) > MAX_EARLY_ANSWERS:
+                    del self._early_answers[next(iter(self._early_answers))]
+            return pending
         if not self._pending_commits:
             return None
         return self._pending_commits.pop(next(iter(self._pending_commits)))
@@ -351,6 +594,14 @@ class SpekoASRClient:
         if task is not None and task is not asyncio.current_task():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        session, self._session = self._session, None
+        if session is not None:
+            drainer = session._drainer  # pylint: disable=protected-access
+            # Closes whichever socket the session holds now, and stops its
+            # replay; wait for that so no replay task outlives the client.
+            await session.aclose()
+            if drainer is not None:
+                await asyncio.gather(drainer, return_exceptions=True)
         websocket, self._ws = self._ws, None
         if websocket is not None:
             try:

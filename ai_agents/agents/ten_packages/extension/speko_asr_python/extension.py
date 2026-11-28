@@ -197,6 +197,9 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 finalize_timeout_sec=self.config.finalize_timeout_sec,
                 on_event=on_event,
                 on_disconnect=on_disconnect,
+                continuation=self.config.continuation,
+                sample_rate=self.config.sample_rate,
+                channels=self.config.channels,
             )
             self.client = client
             try:
@@ -704,9 +707,41 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 int((time.monotonic() - self._connect_started_at) * 1000)
             )
         elif event_type in {"transcript.delta", "transcript.final"}:
+            if event.get("commit_failed"):
+                # The continuing session could not answer this commit (its
+                # audio fell out of the replay log, or the session ended).
+                self.ten_env.log_warn(
+                    "Speko ASR commit was not answered: "
+                    f"{event.get('commit_failed')}",
+                    category=LOG_CATEGORY_VENDOR,
+                )
             await self._send_transcript(
                 event, final=event_type == "transcript.final"
             )
+        elif event_type == "session.reconnecting":
+            # The stream continues in a new session; input keeps going to its
+            # replay log, so TEN sees no disconnect.
+            self.ten_env.log_warn(
+                "Speko ASR stream dropped, continuing in a new session: "
+                f"cause={event.get('cause', '')}",
+                category=LOG_CATEGORY_KEY_POINT,
+            )
+        elif event_type in {"session.continued", "session.restarted"}:
+            self._route = dict(event.get("route") or {})
+            # Replayed audio lies before the last commit: the first segment
+            # after the seam is no sign of a provider clock restarted there.
+            self._commit_boundary_ms = None
+            self.ten_env.log_info(
+                f"Speko ASR {event_type}: "
+                f"request_id={event.get('request_id', '')} "
+                f"route={self._route.get('provider', '')}/"
+                f"{self._route.get('model', '')} "
+                f"replayed_ms={event.get('replayed_ms', 0)} "
+                f"exact={event.get('exact', False)}",
+                category=LOG_CATEGORY_KEY_POINT,
+            )
+        elif event_type == "session.gap":
+            await self._report_gap(event)
         elif event_type in {"usage.updated", "session.closed"}:
             await self.send_vendor_metrics(
                 {"usage": dict(event.get("usage", {}))}
@@ -815,6 +850,38 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                     self.uuid, self.last_finalize_time = turn
         if final and late is None:
             self._final_cursor_ms = max(self._final_cursor_ms, end_ms)
+
+    async def _report_gap(self, event: dict[str, Any]) -> None:
+        """The transcript of a span of audio is unreliable after a seam:
+        words in it may be missing or repeated. A non-fatal error says so;
+        the stream itself goes on."""
+        try:
+            from_ms, to_ms = int(event["from_ms"]), int(event["to_ms"])
+        except (KeyError, TypeError, ValueError):
+            return
+        start = self.audio_timeline.get_audio_duration_before_time(
+            self._provider_origin_ms + from_ms
+        )
+        end = self.audio_timeline.get_audio_duration_before_time(
+            self._provider_origin_ms + to_ms
+        )
+        message = (
+            "Speko ASR transcript may miss or repeat words in "
+            f"{start}-{end} ms of user audio after a reconnect"
+        )
+        self.ten_env.log_warn(message, category=LOG_CATEGORY_VENDOR)
+        await self.send_asr_error(
+            ModuleError(
+                module="asr",
+                code=ModuleErrorCode.NON_FATAL_ERROR.value,
+                message=message,
+                vendor_info=ModuleErrorVendorInfo(
+                    vendor=self.vendor(),
+                    code="session_gap",
+                    message=f"from_ms={from_ms} to_ms={to_ms}",
+                ),
+            )
+        )
 
     async def _report_router_error(
         self, error: SpekoRouterError, code: ModuleErrorCode
