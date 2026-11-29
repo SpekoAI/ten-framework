@@ -523,7 +523,9 @@ async def test_a_failed_send_on_a_plain_session_adds_nothing_to_the_timeline():
         close=AsyncMock(),
     )
     assert not await ext.send_audio(frame(block(1)), "s")
-    assert ext.audio_timeline.get_total_user_audio_duration() == 0
+    # Nothing was sent (actual_send); the frame is dropped audio instead.
+    assert ext.audio_timeline.total_user_audio_duration == 0
+    assert ext.audio_timeline.total_dropped_audio_duration == 100
     assert ext._sent_audio_bytes == 0
 
 
@@ -564,3 +566,125 @@ async def test_a_token_shaped_route_value_is_never_logged(token):
     assert not any(token in line for line in logged)
     assert ext._route["provider"] == "deepgram"
     assert ext._route["model"] == "redacted"
+
+
+@pytest.mark.asyncio
+async def test_a_fast_final_on_a_plain_session_keeps_its_duration():
+    ext, events = extension("https://router.speko.dev")
+
+    async def send_audio(_audio):
+        await ext._on_router_event(
+            {
+                "type": "transcript.final",
+                "text": "w",
+                "segments": [{"text": "w", "start_ms": 0, "end_ms": 100}],
+            }
+        )
+
+    ext.client = MagicMock(
+        is_ready=True,
+        continuing=False,
+        send_audio=AsyncMock(side_effect=send_audio),
+    )
+    assert await ext.send_audio(frame(block(1)), "s")
+    (result,) = payloads(events, "asr_result")
+    assert result["words"][0]["duration_ms"] == 100
+
+
+@pytest.mark.asyncio
+async def test_a_frame_the_continuation_refuses_is_not_counted_as_sent():
+    from speko_asr_python.client import SpekoContinuationError
+
+    ext, _ = extension("https://router.speko.dev")
+    refusals = [None, None, SpekoContinuationError("relay_error", "full")]
+
+    async def send_audio(_audio):
+        refusal = refusals.pop(0)
+        if refusal is not None:
+            raise refusal
+
+    ext.client = MagicMock(
+        is_ready=True,
+        continuing=True,
+        send_audio=AsyncMock(side_effect=send_audio),
+        close=AsyncMock(),
+    )
+    results = [await ext.send_audio(frame(block(1)), "s") for _ in range(3)]
+    assert results == [True, True, False]
+    # actual_send counts the 200 ms accepted; the refused 100 ms is dropped.
+    assert ext.audio_timeline.total_user_audio_duration == 200
+    assert ext.audio_timeline.total_dropped_audio_duration == 100
+    assert ext._sent_audio_bytes == 2 * BLOCK
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("model", "sk_speko_agent_fixture"),
+        ("attempt_id", "sk_speko_agent_fixture"),
+    ],
+)
+async def test_a_key_shaped_route_value_is_redacted(key, value):
+    ext, events = extension("https://router.speko.dev")
+    ext.client = MagicMock(is_ready=True)
+    route = {"provider": "deepgram", "model": "nova-3", key: value}
+    await ext._on_router_event(
+        {
+            "type": "session.continued",
+            "request_id": "req_1",
+            "route": route,
+            "replayed_ms": 0,
+        }
+    )
+    await ext._on_router_event(
+        {"type": "session.gap", "from_ms": 0, "to_ms": 100}
+    )
+    logged = [
+        str(call.args[0])
+        for method in (
+            ext.ten_env.log_info,
+            ext.ten_env.log_warn,
+            ext.ten_env.log_error,
+        )
+        for call in method.call_args_list
+    ]
+    assert value not in json.dumps(events)
+    assert not any(value in line for line in logged)
+    assert ext._route[key] == "redacted"
+
+
+def session_frame(audio, session_id):
+    item = frame(audio)
+    item.get_property_to_json.return_value = (
+        json.dumps({"session_id": session_id}),
+        None,
+    )
+    return item
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_during_recovery_never_gets_the_old_audio():
+    fake = FakeRelay(drop=drop_at_15)
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        ext.RECONNECT_DELAYS = (0.3,)
+        await ext.start_connection()
+        for value in range(1, 16):
+            await ext._handle_audio_frame(
+                ext.ten_env, session_frame(block(value), "A")
+            )
+            await asyncio.sleep(0.005)
+        # The stream is recovering; the caller has moved on to session B.
+        for value in range(16, 31):
+            await ext._handle_audio_frame(
+                ext.ten_env, session_frame(block(value), "B")
+            )
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(1.5)
+        await ext.stop_connection()
+    for result in payloads(events, "asr_result"):
+        session = result["metadata"].get("session_id")
+        for word in result["text"].split():
+            if int(word[1:]) <= 15:
+                assert session == "A", (word, session)

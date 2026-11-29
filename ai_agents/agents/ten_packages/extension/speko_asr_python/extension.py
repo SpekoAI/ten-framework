@@ -60,6 +60,11 @@ def _safe_field(value: Any) -> str:
 _ROUTE_KEYS = ("provider", "model", "region", "attempt_id")
 _ROUTE_VALUE = re.compile(r"[a-z0-9]{1,12}(?:[-_./][a-z0-9]{1,12}){0,5}")
 ROUTE_PLACEHOLDER = "redacted"
+# Leading words of API keys and tokens (sk_..., ghp_..., xoxb-..., eyJ...).
+_SECRET_PREFIX = re.compile(
+    r"(?:sk|pk|rk|ak|ghp|gho|ghs|ghu|xox[a-z]?|eyj|key|token|secret|bearer"
+    r"|api|auth|pat)(?:[-_./]|$)"
+)
 
 
 def _safe_route(route: Any) -> dict[str, str]:
@@ -73,11 +78,12 @@ def _safe_route(route: Any) -> dict[str, str]:
         if value is None or value == "":
             continue
         text = str(value)
-        safe[key] = (
-            text
-            if isinstance(value, str) and _ROUTE_VALUE.fullmatch(text)
-            else ROUTE_PLACEHOLDER
+        known = (
+            isinstance(value, str)
+            and _ROUTE_VALUE.fullmatch(text) is not None
+            and not _SECRET_PREFIX.match(text)
         )
+        safe[key] = text if known else ROUTE_PLACEHOLDER
     return safe
 
 
@@ -118,6 +124,8 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         self._route: dict[str, Any] = {}
         # Session of the frames held while disconnected; one session at a time.
         self._buffered_session: str | None = None
+        # Session of the audio sent on the current stream.
+        self._stream_session: str | None = None
         # Base _connection_lock -> swap -> I/O. Callbacks never acquire these
         # locks: connect/close/commit may themselves be awaiting a callback.
         self._swap_lock = asyncio.Lock()
@@ -215,6 +223,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             # change state or report results belonging to a newer generation.
             self._detach_client()
             await self._close_retired_clients()
+            self._stream_session = None
             self._provider_origin_ms = self._vendor_audio_duration()
             self._commit_boundary_ms = None
             self._final_cursor_ms = (
@@ -407,6 +416,8 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             async with self._metadata_lock:
                 if self.stopped:
                     return
+                if self.is_connected():
+                    await self._end_replay_on_session_change(frame)
                 if not self.is_connected():
                     size = len(frame.get_buf())
                     policy = self.buffer_strategy()
@@ -439,6 +450,36 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                         self.buffered_frames_size -= dropped_size
                         self._record_dropped_audio(dropped_size)
                 await super()._handle_audio_frame(ten_env, frame)
+
+    async def _end_replay_on_session_change(self, frame: AudioFrame) -> None:
+        """A frame of another session while the continuing session is still
+        recovering: the replay would carry the old session's audio into the
+        new one's results. End that stream, as the disconnected buffer does,
+        and let the new session's audio start a fresh one."""
+        session = self._frame_session_id(frame)
+        if session is None:
+            session = self._stream_session
+        client = self.client
+        if (
+            client is not None
+            and client.recovering is True
+            and self._stream_session is not None
+            and session != self._stream_session
+        ):
+            undelivered = client.undelivered_bytes()
+            self._detach_client()
+            # Its replay never reaches a provider.
+            self._uncount_sent_audio(
+                undelivered, self._audio_duration_ms(undelivered)
+            )
+            self._stream_session = None
+            await self.on_disconnected(
+                message="Speko ASR stream ended for a new session"
+            )
+            self._schedule_reconnect()
+            return
+        if session is not None:
+            self._stream_session = session
 
     def _drop_buffered_frames(self) -> None:
         dropped = []
@@ -550,17 +591,16 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 # session's clock starts after it, as the caller's does.
                 # Compute each increment from cumulative bytes, not separately
                 # rounded frame durations (notably for 44.1 kHz input).
-                if client.continuing is True:
-                    # The session's log holds the audio once accepted, and a
-                    # final for it can be handled while the send is awaited.
-                    self._count_sent_audio(audio)
+                # Counted before the send: a final for this audio can be
+                # handled while the send is still awaited. A send that fails
+                # takes it back, as audio that never reached a provider.
+                added_ms = self._count_sent_audio(audio)
+                try:
                     await client.send_audio(audio)
-                    return epoch == self._connection_epoch
-                await client.send_audio(audio)
-                if epoch != self._connection_epoch:
-                    return False
-                self._count_sent_audio(audio)
-                return True
+                except BaseException:
+                    self._uncount_sent_audio(len(audio), added_ms)
+                    raise
+                return epoch == self._connection_epoch
         except Exception as caught:
             error = self._router_error(caught)
         finally:
@@ -569,15 +609,39 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             await self._reset_connection(error, epoch)
         return False
 
-    def _count_sent_audio(self, audio: bytes) -> None:
+    def _count_sent_audio(self, audio: bytes) -> int:
         # Compute each increment from cumulative bytes, not separately
         # rounded frame durations (notably for 44.1 kHz input).
         before_ms = self._audio_duration_ms(self._sent_audio_bytes)
         self._sent_audio_bytes += len(audio)
         self._total_audio_bytes += len(audio)
-        self.audio_timeline.add_user_audio(
-            self._audio_duration_ms(self._sent_audio_bytes) - before_ms
-        )
+        added_ms = self._audio_duration_ms(self._sent_audio_bytes) - before_ms
+        self.audio_timeline.add_user_audio(added_ms)
+        return added_ms
+
+    def _uncount_sent_audio(self, size: int, added_ms: int) -> None:
+        """Take counted audio back off the sent total (actual_send) and the
+        timeline's latest user audio, and record it as dropped: it exists
+        in the caller's audio but no provider got it."""
+        self._sent_audio_bytes = max(0, self._sent_audio_bytes - size)
+        self._total_audio_bytes = max(0, self._total_audio_bytes - size)
+        timeline = self.audio_timeline
+        left = min(added_ms, timeline.total_user_audio_duration)
+        timeline.total_user_audio_duration -= left
+        events = timeline.timeline
+        for index in range(len(events) - 1, -1, -1):
+            if not left:
+                break
+            kind, duration = events[index]
+            if kind.name != "USER_AUDIO":
+                continue
+            taken = min(duration, left)
+            left -= taken
+            if duration == taken:
+                del events[index]
+            else:
+                events[index] = (kind, duration - taken)
+        self._record_dropped_audio(size)
 
     @override
     async def on_data(self, ten_env: AsyncTenEnv, data: Data) -> None:
