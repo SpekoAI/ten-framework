@@ -227,6 +227,12 @@ class SpekoASRClient:
         self._undelivered_at_close = 0
         # The write on the wire: (stream position it ends at, new bytes).
         self._in_flight: tuple[int, int] | None = None
+        # Where the continuing session's finals have closed the stream
+        # (covered_ms, or a timed final's end), and whether the Router ended
+        # it with session.closed (all audio answered).
+        self._finalized_ms = 0
+        self._closed_cleanly = False
+        self._lost_at_close = (0, 0)
         # A continuation dial was refused outright (not an outage).
         self._refused = False
         self._early_answers: dict[str, None] = {}
@@ -289,14 +295,20 @@ class SpekoASRClient:
         before the write returns, but it is not delivered yet."""
         return self._in_flight[1] if self._in_flight is not None else 0
 
-    def unfinalized_span_ms(self) -> tuple[int, int]:
-        """(from, to) on the stream timeline: the audio a continuation would
-        replay, which no final has covered yet."""
-        session = self._session
-        if session is None:
-            return (0, 0)
-        # pylint: disable=protected-access
-        return (session._ms(session._trim), session._ms(session._appended))
+    def lost_span_ms(self) -> tuple[int, int]:
+        """Once closed: (from, to) on the stream timeline, the audio no final
+        covered when the stream ended without the Router's session.closed
+        (a drop, or a recovery abandoned). (0, 0) when nothing was lost."""
+        return self._lost_at_close
+
+    def _note_final(self, data: dict[str, Any]) -> None:
+        covered = data.get("covered_ms")
+        if type(covered) is int and covered > 0:
+            self._finalized_ms = max(self._finalized_ms, covered)
+        for segment in data.get("segments") or []:
+            end = segment.get("end_ms") if isinstance(segment, dict) else None
+            if type(end) is int:
+                self._finalized_ms = max(self._finalized_ms, end)
 
     def _sent(self, size: int) -> None:
         """A write of size bytes started on a socket of the continuing
@@ -718,9 +730,14 @@ class SpekoASRClient:
                 elif kind == "usage.reported":
                     self.usage = data
                 elif kind == "session.closed":
+                    self._closed_cleanly = True
                     await self.on_event({"type": kind, "usage": self.usage})
                     break
                 else:
+                    if kind == "transcript.final":
+                        # Read as it arrives: a final can cover audio whose
+                        # write has not returned yet.
+                        self._note_final(data)
                     if kind == "session.reconnecting":
                         # Before the next session's replay resets it.
                         self._delivered_high = max(
@@ -832,6 +849,13 @@ class SpekoASRClient:
             await asyncio.gather(task, return_exceptions=True)
         session, self._session = self._session, None
         if session is not None:
+            # pylint: disable=protected-access
+            if not self._closed_cleanly:
+                self._lost_at_close = (
+                    max(session._ms(session._trim), self._finalized_ms),
+                    session._ms(session._appended),
+                )
+            # pylint: enable=protected-access
             self._undelivered_at_close = max(
                 0,
                 session._appended  # pylint: disable=protected-access

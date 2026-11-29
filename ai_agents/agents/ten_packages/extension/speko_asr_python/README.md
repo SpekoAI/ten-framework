@@ -137,11 +137,15 @@ shape of names like `deepgram` or `nova-3`; anything else, such as a
 token- or key-shaped string (`sk_...`, `ghp_...`, `eyJ...`), becomes `redacted`.
 A continuation never crosses a TEN `session_id` change. When the frames'
 `session_id` changes, the current stream is finished normally: its last
-finals are reported under the session they belong to, and its replay log goes
-with it. The new session starts a fresh stream with its own result ids. A
-stream still recovering from a drop at that moment is abandoned instead, with
-one non-fatal `session_gap` for the audio no final covered. An untimed final
-with `covered_ms` ends where that audio ends. On a continuing stream, audio
+results, including any still waiting to be reported, are reported under the
+session they belong to, and its replay log goes with it. The new session
+starts a fresh stream with its own result ids and its own
+`max_reconnect_attempts`, and its connection is reported under it. A stream
+that ends without the Router's `session.closed` (one still recovering from a
+drop, or whose socket just closed) reports one non-fatal `session_gap` for the
+audio no final covered; audio a final covered is never reported as a gap. An
+untimed final with `covered_ms`, including the late answer to a timed-out
+commit, ends where that audio ends. On a continuing stream, audio
 counts as sent (`actual_send`) once a socket's write of it has completed:
 never while it waits in the replay log or is in flight, so the count never
 goes back, and a replay's re-sends count once. A final that arrives before its

@@ -133,6 +133,9 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         # The TEN session whose audio the current continuing stream carries:
         # a continuation never crosses a session_id change.
         self._stream_session: str | None = None
+        # The TEN session of the last frame consumed: its change starts the
+        # next session's result ids and reconnect budget.
+        self._result_session: str | None = None
         # Epochs of streams finishing at a session change: their last finals
         # are still reported, under the session they belong to.
         self._draining_epochs: set[int] = set()
@@ -483,37 +486,44 @@ class SpekoASRExtension(AsyncASRBaseExtension):
 
     async def _end_stream_on_session_change(self, frame: AudioFrame) -> None:
         """A continuation never crosses a TEN session_id change. The stream
-        of the previous session is finished normally (its last finals are
+        of the previous session is finished normally (its last results are
         reported under it) and its replay log goes with it; the new session
-        gets a fresh stream. A stream still recovering from a drop is
-        abandoned instead, with one non-fatal session_gap for the audio no
-        final covered."""
+        gets a fresh stream, its own result ids and reconnect budget, and
+        its connection is reported under it. A stream that ends without the
+        Router's session.closed (a drop, or a recovery abandoned) reports one
+        non-fatal session_gap for the audio no final covered."""
         session = self._frame_session_id(frame)
-        client = self.client
-        if (
-            self.stopped
-            or session is None
-            or self._stream_session is None
-            or session == self._stream_session
-            or client is None
-            or client.continuing is not True
-        ):
+        if self.stopped or session is None:
             return
+        previous, self._result_session = self._result_session, session
+        if previous is None or previous == session:
+            return
+        client = self.client
+        ended = False
+        if (
+            client is not None
+            and client.continuing is True
+            and self._stream_session is not None
+            and self._stream_session != session
+        ):
+            ended = await self._finish_stream(client)
+        self._reconnect_attempts = 0
+        self.uuid = self._get_uuid()
+        metadata = self._frame_metadata(frame)
+        async with self._metadata_lock:
+            self.metadata = metadata
+            self.session_id = session
+        if ended:
+            await self._ensure_connection()
+
+    async def _finish_stream(self, client: SpekoASRClient) -> bool:
         epoch = self._connection_epoch
-        gap = None
-        if client.recovering is True:
-            from_ms, to_ms = client.unfinalized_span_ms()
-            if to_ms > from_ms:
-                gap = (
-                    self._map_start(self._provider_origin_ms + from_ms),
-                    from_ms,
-                    to_ms,
-                )
+        before = self.audio_timeline.get_total_user_audio_duration()
         self._draining_epochs.add(epoch)
         try:
             async with self._swap_lock:
                 if epoch != self._connection_epoch:
-                    return
+                    return False
                 self._detach_client()
                 # A recovering client closes without a drain; its audio that
                 # no socket got is recorded as dropped.
@@ -521,17 +531,30 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         finally:
             self._draining_epochs.discard(epoch)
         self._stream_session = None
-        if gap is not None:
-            start, from_ms, to_ms = gap
-            await self._send_gap(
-                start,
-                self.audio_timeline.get_total_user_audio_duration(),
-                from_ms,
-                to_ms,
+        span = client.lost_span_ms()
+        if isinstance(span, tuple) and span[1] > span[0]:
+            from_ms, to_ms = span
+            position = self._provider_origin_ms + from_ms
+            vendor = self._vendor_audio_duration()
+            end = self.audio_timeline.get_total_user_audio_duration()
+            # Past what any socket got, the span starts in the audio just
+            # recorded as dropped.
+            start = (
+                self._map_start(position)
+                if position <= vendor
+                else before + position - vendor
             )
-        # The new TEN session's results start their own id sequence.
-        self.uuid = self._get_uuid()
-        await self._ensure_connection()
+            await self._send_gap(min(start, end), end, from_ms, to_ms)
+        return True
+
+    @staticmethod
+    def _frame_metadata(frame: AudioFrame) -> dict[str, Any]:
+        raw, _ = frame.get_property_to_json("metadata")
+        try:
+            metadata = json.loads(raw) if raw else None
+        except ValueError:
+            return {}
+        return metadata if isinstance(metadata, dict) else {}
 
     def _drop_buffered_frames(self) -> None:
         dropped = []
@@ -1065,6 +1088,12 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 end_ms = max(word.start_ms + word.duration_ms for word in words)
             elif late is not None:
                 start_ms, end_ms = late["start_ms"], late["end_ms"]
+                covered = event.get("covered_ms")
+                if type(covered) is int and covered > 0:
+                    # It says where its audio ends, past the commit's view.
+                    end_ms = timeline.get_audio_duration_before_time(
+                        late["provider_origin_ms"] + covered
+                    )
             else:
                 start_ms = self._final_cursor_ms
                 covered = event.get("covered_ms")
@@ -1076,7 +1105,12 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 else:
                     end_ms = timeline.get_total_user_audio_duration()
         async with self._metadata_lock:
-            if self.stopped or epoch != self._connection_epoch:
+            # A stream ended by a session change still reports what it had
+            # in flight while it drains.
+            if self.stopped or (
+                epoch != self._connection_epoch
+                and epoch not in self._draining_epochs
+            ):
                 return
             previous = self.metadata, self.session_id
             turn = self.uuid, self.last_finalize_time
