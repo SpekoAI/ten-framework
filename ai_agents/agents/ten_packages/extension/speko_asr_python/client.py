@@ -174,6 +174,7 @@ class SpekoASRClient:
         on_disconnect: DisconnectHandler,
         continuation: bool = False,
         before_redial: Callable[[], Awaitable[None]] | None = None,
+        on_delivered: Callable[[int], None] | None = None,
         sample_rate: int = 16000,
         channels: int = 1,
     ) -> None:
@@ -191,6 +192,9 @@ class SpekoASRClient:
         # reconnect policy (backoff, attempt ceiling). Raising GatewayError
         # with code retry_exhausted ends the stream.
         self.before_redial = before_redial
+        # Called with the bytes a socket of the continuing session got for the
+        # first time, as soon as it got them.
+        self.on_delivered = on_delivered
         self.sample_rate = sample_rate
         self.channels = channels
 
@@ -217,6 +221,7 @@ class SpekoASRClient:
         self._failure: SpekoRouterError | None = None
         # The furthest stream position any socket of the session received.
         self._delivered_high = 0
+        self._undelivered_at_close = 0
         self._early_answers: dict[str, None] = {}
 
     def stop_redials(self) -> None:
@@ -253,30 +258,46 @@ class SpekoASRClient:
         """The continuing session is between a drop and catching up."""
         return self._session is not None and self._session.recovering
 
-    @property
-    def seam_open(self) -> bool:
-        """From a drop until a final on audio sent after the replay: replayed
-        audio may still be finalized, so its results are still to come.
-        (The session resets its attempts only on such a final.)"""
-        session = self._session
-        return session is not None and (
-            session.recovering
-            or session._attempts > 0  # pylint: disable=protected-access
-        )
-
     def undelivered_bytes(self) -> int:
-        """Audio the continuing session accepted that no socket ever got.
+        """Once closed: audio the continuing session accepted that no socket
+        ever got. Read after close, when no write is still in flight."""
+        return self._undelivered_at_close
 
-        A replay re-sends audio an earlier socket already delivered; that
-        audio was sent, so the high-water mark of delivery counts, not the
-        current socket's position."""
+    def delivered_bytes(self) -> int:
+        """Where the current socket of the continuing session has got to: a
+        replay's position while it runs, the live edge after."""
+        session = self._session
+        # pylint: disable-next=protected-access
+        return session._delivered if session is not None else 0
+
+    def accepted_bytes(self) -> int:
+        """Audio the continuing session has accepted: the stream position
+        the next chunk starts at."""
+        session = self._session
+        # pylint: disable-next=protected-access
+        return session._appended if session is not None else 0
+
+    def _sent(self, size: int) -> None:
+        """A socket of the continuing session got size bytes. The session
+        records where they end only once the write returns; until then its
+        delivered position is where they start."""
         session = self._session
         if session is None:
-            return 0
+            return
         # pylint: disable-next=protected-access
-        delivered = max(self._delivered_high, session._delivered)
-        # pylint: disable-next=protected-access
-        return max(0, session._appended - delivered)
+        start = session._delivered
+        end = start + size
+        if end <= self._delivered_high:
+            return
+        new = end - max(start, self._delivered_high)
+        self._delivered_high = end
+        if self.on_delivered is not None:
+            self.on_delivered(new)
+
+    def _adapter(self, connection: ClientConnection) -> ClientWebSocketResponse:
+        adapter = ClientWebSocketResponse(connection)
+        adapter.on_sent = self._sent
+        return adapter
 
     @property
     def continuing(self) -> bool:
@@ -363,7 +384,7 @@ class SpekoASRClient:
         return ContinuingSpeechSession(
             dial=self._dial,
             configure=dict(self.configure),
-            websocket=ClientWebSocketResponse(self._ws),
+            websocket=self._adapter(self._ws),
             ready=ready,
             metadata={
                 "request_id": str(ready.get("request_id", "")),
@@ -438,7 +459,7 @@ class SpekoASRClient:
                 )
             if not isinstance(event.get("route"), dict):
                 event["route"] = {}
-            return ClientWebSocketResponse(connection), event
+            return self._adapter(connection), event
 
         try:
             return await asyncio.wait_for(establish(), self.ready_timeout_sec)
@@ -769,6 +790,11 @@ class SpekoASRClient:
             await asyncio.gather(task, return_exceptions=True)
         session, self._session = self._session, None
         if session is not None:
+            self._undelivered_at_close = max(
+                0,
+                session._appended  # pylint: disable=protected-access
+                - self._delivered_high,
+            )
             drainer = session._drainer  # pylint: disable=protected-access
             # Closes whichever socket the session holds now, and stops its
             # replay; wait for that so no replay task outlives the client.
