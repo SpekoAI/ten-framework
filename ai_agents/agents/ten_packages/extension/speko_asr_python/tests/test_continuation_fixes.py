@@ -309,7 +309,7 @@ async def test_a_clean_close_on_the_first_replay_write_stays_clean():
 
 @pytest.mark.asyncio
 async def test_a_stop_between_the_backoff_and_the_handshake_opens_no_socket():
-    from speko_asr_python.continuation import DialCancelled
+    from speko_asr_python.continuation import DialCancelled, DialUnknown
 
     client = SpekoASRClient(
         api_key="key",
@@ -321,19 +321,23 @@ async def test_a_stop_between_the_backoff_and_the_handshake_opens_no_socket():
         on_disconnect=AsyncMock(),
         continuation=True,
     )
-    opened = []
+    opened_while_stopping = []
 
     async def open_socket(key):
-        opened.append(key)
-        raise OSError("no handshake expected")
+        opened_while_stopping.append(client._closing)
+        raise OSError("no handshake here")
 
     async def before_redial():
-        # Stop lands after the backoff's own check, before the handshake
-        # task takes its first step.
+        # Stop lands after the backoff's own check. Before Python 3.12 the
+        # handshake runs as its own task, which starts after this callback;
+        # from 3.12 it runs inline, before it. Either way no socket may open
+        # once stop has landed.
         asyncio.get_running_loop().call_soon(client.stop_redials)
 
     client._open_socket = open_socket
     client.before_redial = before_redial
-    with pytest.raises(DialCancelled):
+    with pytest.raises((DialCancelled, DialUnknown)):
         await client._dial("{}", "key", lambda: False)
-    assert opened == []
+    await asyncio.sleep(0)
+    assert client._closing
+    assert True not in opened_while_stopping

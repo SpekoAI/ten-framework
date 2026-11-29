@@ -215,6 +215,8 @@ class SpekoASRClient:
         self._session: ContinuingSpeechSession | None = None
         # Why the continuing session's reader ended, once it has.
         self._failure: SpekoRouterError | None = None
+        # The furthest stream position any socket of the session received.
+        self._delivered_high = 0
         self._early_answers: dict[str, None] = {}
 
     def stop_redials(self) -> None:
@@ -251,13 +253,30 @@ class SpekoASRClient:
         """The continuing session is between a drop and catching up."""
         return self._session is not None and self._session.recovering
 
+    @property
+    def seam_open(self) -> bool:
+        """From a drop until a final on audio sent after the replay: replayed
+        audio may still be finalized, so its results are still to come.
+        (The session resets its attempts only on such a final.)"""
+        session = self._session
+        return session is not None and (
+            session.recovering
+            or session._attempts > 0  # pylint: disable=protected-access
+        )
+
     def undelivered_bytes(self) -> int:
-        """Audio the continuing session accepted but no provider got yet."""
+        """Audio the continuing session accepted that no socket ever got.
+
+        A replay re-sends audio an earlier socket already delivered; that
+        audio was sent, so the high-water mark of delivery counts, not the
+        current socket's position."""
         session = self._session
         if session is None:
             return 0
         # pylint: disable-next=protected-access
-        return max(0, session._appended - session._delivered)
+        delivered = max(self._delivered_high, session._delivered)
+        # pylint: disable-next=protected-access
+        return max(0, session._appended - delivered)
 
     @property
     def continuing(self) -> bool:
@@ -647,6 +666,11 @@ class SpekoASRClient:
                     break
                 else:
                     if kind == "session.reconnecting":
+                        # Before the next session's replay resets it.
+                        self._delivered_high = max(
+                            self._delivered_high,
+                            session._delivered,  # pylint: disable=protected-access
+                        )
                         # The dropped socket is still the session's own here.
                         # pylint: disable-next=protected-access
                         dropped = session._ws
