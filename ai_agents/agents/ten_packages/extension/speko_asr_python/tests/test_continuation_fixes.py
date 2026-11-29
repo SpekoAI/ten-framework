@@ -305,3 +305,35 @@ async def test_a_clean_close_on_the_first_replay_write_stays_clean():
     async for _ in adapter:
         pass
     assert adapter.clean_close is True
+
+
+@pytest.mark.asyncio
+async def test_a_stop_between_the_backoff_and_the_handshake_opens_no_socket():
+    from speko_asr_python.continuation import DialCancelled
+
+    client = SpekoASRClient(
+        api_key="key",
+        base_url="http://127.0.0.1:1",
+        configure={},
+        ready_timeout_sec=1,
+        finalize_timeout_sec=1,
+        on_event=AsyncMock(),
+        on_disconnect=AsyncMock(),
+        continuation=True,
+    )
+    opened = []
+
+    async def open_socket(key):
+        opened.append(key)
+        raise OSError("no handshake expected")
+
+    async def before_redial():
+        # Stop lands after the backoff's own check, before the handshake
+        # task takes its first step.
+        asyncio.get_running_loop().call_soon(client.stop_redials)
+
+    client._open_socket = open_socket
+    client.before_redial = before_redial
+    with pytest.raises(DialCancelled):
+        await client._dial("{}", "key", lambda: False)
+    assert opened == []

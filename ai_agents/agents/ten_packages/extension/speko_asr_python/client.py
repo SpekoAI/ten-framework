@@ -247,6 +247,19 @@ class SpekoASRClient:
         return self._failure or _session_error(error)
 
     @property
+    def recovering(self) -> bool:
+        """The continuing session is between a drop and catching up."""
+        return self._session is not None and self._session.recovering
+
+    def undelivered_bytes(self) -> int:
+        """Audio the continuing session accepted but no provider got yet."""
+        session = self._session
+        if session is None:
+            return 0
+        # pylint: disable-next=protected-access
+        return max(0, session._appended - session._delivered)
+
+    @property
     def continuing(self) -> bool:
         """A continuing session owns the stream: its times are on one stream
         timeline across drops and commits."""
@@ -373,6 +386,9 @@ class SpekoASRClient:
 
         async def establish() -> tuple[ClientWebSocketResponse, dict]:
             nonlocal connection
+            if self._closing:
+                # Stop landed before this task's first step: no handshake.
+                raise DialCancelled()
             connection = await self._open_socket(key)
             if cancelled() or self._closing:
                 # No configure went out, so no session started.
