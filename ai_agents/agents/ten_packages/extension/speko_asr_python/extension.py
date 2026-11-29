@@ -274,6 +274,13 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         if client is not None:
             # Before any wait for its locks: a retired client never redials.
             client.stop_redials()
+            if client.continuing is True:
+                # Audio its session accepted and no socket ever got was
+                # counted as sent: it is dropped audio instead.
+                undelivered = client.undelivered_bytes()
+                self._uncount_sent_audio(
+                    undelivered, self._audio_duration_ms(undelivered)
+                )
             self._retired_clients.append(client)
 
     async def _close_retired_clients(self, *, drain: bool = False) -> None:
@@ -452,9 +459,9 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 await super()._handle_audio_frame(ten_env, frame)
 
     async def _end_replay_on_session_change(self, frame: AudioFrame) -> None:
-        """A frame of another session while the continuing session is still
-        recovering: the replay would carry the old session's audio into the
-        new one's results. End that stream, as the disconnected buffer does,
+        """A frame of another session while a continuation's seam is open (a
+        replay under way or its finals still to come): those results would
+        carry the old session's audio under the new one's id. End that stream, as the disconnected buffer does,
         and let the new session's audio start a fresh one."""
         session = self._frame_session_id(frame)
         if session is None:
@@ -462,17 +469,15 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         client = self.client
         if (
             client is not None
-            and client.recovering is True
+            and client.seam_open is True
             and self._stream_session is not None
             and session != self._stream_session
         ):
-            undelivered = client.undelivered_bytes()
             self._detach_client()
-            # Its replay never reaches a provider.
-            self._uncount_sent_audio(
-                undelivered, self._audio_duration_ms(undelivered)
-            )
             self._stream_session = None
+            # A deliberate reset, not a failure: the new session's stream
+            # gets its own attempts under max_reconnect_attempts.
+            self._reconnect_attempts = 0
             await self.on_disconnected(
                 message="Speko ASR stream ended for a new session"
             )
@@ -947,11 +952,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             else:
                 origin = late["provider_origin_ms"]
             for start, end, word in segments:
-                mapped_start = (
-                    self.audio_timeline.get_audio_duration_before_time(
-                        origin + start
-                    )
-                )
+                mapped_start = self._map_start(origin + start)
                 mapped_end = self.audio_timeline.get_audio_duration_before_time(
                     origin + end
                 )
@@ -1020,9 +1021,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             from_ms, to_ms = int(event["from_ms"]), int(event["to_ms"])
         except (KeyError, TypeError, ValueError):
             return
-        start = self.audio_timeline.get_audio_duration_before_time(
-            self._provider_origin_ms + from_ms
-        )
+        start = self._map_start(self._provider_origin_ms + from_ms)
         end = self.audio_timeline.get_audio_duration_before_time(
             self._provider_origin_ms + to_ms
         )
@@ -1113,6 +1112,17 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 * self.input_audio_channels()
                 * self.input_audio_sample_width()
             )
+        )
+
+    def _map_start(self, provider_ms: int) -> int:
+        """Where audio starting at provider_ms starts on the caller's
+        timeline. The timeline maps a boundary to its left: audio that
+        starts right after dropped audio would start before it. One ms
+        later is unambiguous; inside silence it maps no further."""
+        timeline = self.audio_timeline
+        return max(
+            timeline.get_audio_duration_before_time(provider_ms),
+            timeline.get_audio_duration_before_time(provider_ms + 1) - 1,
         )
 
     def _vendor_audio_duration(self) -> int:

@@ -607,6 +607,7 @@ async def test_a_frame_the_continuation_refuses_is_not_counted_as_sent():
         is_ready=True,
         continuing=True,
         send_audio=AsyncMock(side_effect=send_audio),
+        undelivered_bytes=MagicMock(return_value=0),
         close=AsyncMock(),
     )
     results = [await ext.send_audio(frame(block(1)), "s") for _ in range(3)]
@@ -688,3 +689,170 @@ async def test_a_new_session_during_recovery_never_gets_the_old_audio():
         for word in result["text"].split():
             if int(word[1:]) <= 15:
                 assert session == "A", (word, session)
+
+
+def received_ms(fake, connection):
+    record = fake.received.get(connection) or []
+    totals = [entry[-1] for entry in record if entry[0] == "bytes"]
+    return (totals[-1] if totals else 0) * BLOCK_MS // BLOCK
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_after_the_replay_but_before_its_finals_stays_apart():
+    # No final until the stream closes: the replayed A audio is still being
+    # finalized when B's frames arrive, though the replay itself is out.
+    fake = FakeRelay(final_every=1000, drop=drop_at_15)
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        ext.RECONNECT_DELAYS = (0.05,)
+        await ext.start_connection()
+        for value in range(1, 16):
+            await ext._handle_audio_frame(
+                ext.ten_env, session_frame(block(value), "A")
+            )
+            await asyncio.sleep(0.005)
+        await wait_until(
+            lambda: len(fake.dials) == 2
+            and ext.client is not None
+            and not ext.client.recovering
+        )
+        for value in range(16, 21):
+            await ext._handle_audio_frame(
+                ext.ten_env, session_frame(block(value), "B")
+            )
+            await asyncio.sleep(0.005)
+        # B's turn ends while connected: its final carries whatever the
+        # stream still had to finalize. (Frames requeued on a new
+        # session.ready go through the consumer first, as TEN's would.)
+        await wait_until(ext.is_connected)
+        while not ext.audio_frames_queue.empty():
+            await ext._handle_audio_frame(
+                ext.ten_env, ext.audio_frames_queue.get_nowait()
+            )
+        await ext.on_data(ext.ten_env, finalize_data("b"))
+        await asyncio.sleep(0.3)
+        await ext.stop_connection()
+    assert any(result["final"] for result in payloads(events, "asr_result"))
+    for result in payloads(events, "asr_result"):
+        session = result["metadata"].get("session_id")
+        for word in result["text"].split():
+            if int(word[1:]) <= 15:
+                assert session == "A", (word, session)
+
+
+@pytest.mark.asyncio
+async def test_audio_a_refused_continuation_never_delivered_is_not_sent():
+    fake = FakeRelay(
+        drop=drop_at_15,
+        refuse=lambda index: (
+            {"code": "route_not_found", "retryable": False}
+            if index == 1
+            else None
+        ),
+    )
+    async with relay(fake) as origin:
+        ext, _ = extension(origin)
+        ext.RECONNECT_DELAYS = (0.3,)
+        await ext.start_connection()
+        for value in range(1, 16):
+            await ext.send_audio(frame(block(value)), "s")
+            await asyncio.sleep(0.005)
+        # The outage: these go to the replay log, then the continuation is
+        # refused and they never reach a provider.
+        for value in range(16, 21):
+            await ext.send_audio(frame(block(value)), "s")
+        await wait_until(lambda: len(fake.dials) >= 3 and ext.is_connected())
+        await asyncio.sleep(0.2)
+        await ext.stop_connection()
+    delivered = received_ms(fake, 0) + received_ms(fake, 2)
+    assert ext.audio_timeline.total_user_audio_duration == delivered
+
+
+@pytest.mark.asyncio
+async def test_a_session_change_mid_replay_keeps_audio_the_first_socket_got():
+    fake = FakeRelay(drop=drop_at_15)
+    async with relay(fake) as origin:
+        ext, _ = extension(origin)
+        ext.RECONNECT_DELAYS = (0.05,)
+        await ext.start_connection()
+        for value in range(1, 16):
+            await ext._handle_audio_frame(
+                ext.ten_env, session_frame(block(value), "A")
+            )
+            await asyncio.sleep(0.005)
+        await wait_until(lambda: len(fake.dials) == 2)
+        # Mid replay: B's frame ends the continuation.
+        await ext._handle_audio_frame(
+            ext.ten_env, session_frame(block(16), "B")
+        )
+        await wait_until(lambda: len(fake.dials) >= 3 and ext.is_connected())
+        await asyncio.sleep(0.3)
+        await ext.stop_connection()
+    delivered = received_ms(fake, 0) + received_ms(fake, 2)
+    assert ext.audio_timeline.total_user_audio_duration == delivered
+    assert ext.audio_timeline.total_user_audio_duration >= 1500
+
+
+@pytest.mark.asyncio
+async def test_a_word_after_a_failed_send_starts_after_the_lost_audio():
+    ext, events = extension("https://router.speko.dev")
+    failing = MagicMock(
+        is_ready=True,
+        continuing=False,
+        send_audio=AsyncMock(side_effect=[None, OSError("closed")]),
+        close=AsyncMock(),
+    )
+    ext.client = failing
+    assert await ext.send_audio(frame(block(1)), "s")
+    assert not await ext.send_audio(frame(block(2)), "s")
+    # The reconnect, as start_connection sets it up.
+    ext.client = MagicMock(
+        is_ready=True, continuing=False, send_audio=AsyncMock()
+    )
+    ext._provider_origin_ms = ext._vendor_audio_duration()
+    assert await ext.send_audio(frame(block(3)), "s")
+    await ext._on_router_event(
+        {
+            "type": "transcript.final",
+            "text": "w3",
+            "segments": [{"text": "w3", "start_ms": 0, "end_ms": 100}],
+        }
+    )
+    (result,) = payloads(events, "asr_result")
+    word = result["words"][0]
+    assert (word["start_ms"], word["duration_ms"]) == (200, 100)
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_gets_its_own_attempts_under_a_ceiling():
+    fake = FakeRelay(
+        drop=drop_at_15,
+        # The continuation's handshake hangs until B arrives.
+        ready_delay=lambda index: 3.0 if index == 1 else 0.0,
+    )
+    async with relay(fake) as origin:
+        ext, events = extension(origin, max_reconnect_attempts=1)
+        ext.RECONNECT_DELAYS = (0.05,)
+        await ext.start_connection()
+        for value in range(1, 16):
+            await ext._handle_audio_frame(
+                ext.ten_env, session_frame(block(value), "A")
+            )
+            await asyncio.sleep(0.005)
+        await wait_until(lambda: ext._reconnect_attempts == 1)
+        first = ext.client
+        await ext._handle_audio_frame(
+            ext.ten_env, session_frame(block(16), "B")
+        )
+        # B's own fresh session connects: the attempt the continuation spent
+        # does not count against it.
+        await wait_until(
+            lambda: ext.is_connected() and ext.client is not first, 8.0
+        )
+        await ext.stop_connection()
+    assert ext._permanent_error is None
+    assert not [
+        error
+        for error in payloads(events, "error")
+        if error["code"] == int(ModuleErrorCode.FATAL_ERROR.value)
+    ]

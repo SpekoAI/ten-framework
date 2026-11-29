@@ -135,9 +135,13 @@ codes and ids are logged only when they look like identifiers. Route values
 (provider, model, region, attempt id) are logged and reported only in the
 shape of names like `deepgram` or `nova-3`; anything else, such as a
 token- or key-shaped string (`sk_...`, `ghp_...`, `eyJ...`), becomes `redacted`.
-A frame of another `session_id` while a continuation is still recovering
-ends that stream: its unsent audio is recorded as dropped rather than replayed
-into the new session's results. The new session starts a fresh stream.
+A frame of another `session_id` while a continuation's seam is open (from
+the drop until a final on audio sent after the replay) ends that stream. Its
+audio that no socket ever got is recorded as dropped rather than replayed
+into the new session's results, and the new session starts a fresh stream
+with its own reconnect attempts. A stream that ends any other way also
+records its never-delivered audio as dropped. Audio a replay re-sends is
+counted once.
 Audio of a send that fails or is refused counts as dropped, not as sent. An account refusal mid-stream is
 fatal even when audio frames meet the closing session first, and a stop
 prevents any further redial before it waits for in-flight sends.
