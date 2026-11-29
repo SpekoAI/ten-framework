@@ -138,13 +138,24 @@ token- or key-shaped string (`sk_...`, `ghp_...`, `eyJ...`), becomes `redacted`.
 Results are reported under the session whose audio they cover. The extension
 records where each `session_id`'s audio starts on the provider timeline, and
 places timed results by their segments: a final over two sessions' audio is
-split into one result per session. Untimed results on a continuing stream go
-to the session whose audio the socket has just received (an earlier one's
+split into one result per session. A segment belongs to the session holding
+its midpoint, and the final's own text is split along the segments, so words
+without times stay in the part before them. When the text and segments do not
+line up, the whole final goes to the session holding most of its audio. Each
+session has its own result id: an earlier session's part keeps that session's
+id and carries no TTLW, while the current session's part keeps the id of its
+interims and the turn's TTLW. An untimed final with `covered_ms` goes to the
+session whose audio ends there. Other untimed results on a continuing stream
+go to the session whose audio the socket has just received (an earlier one's
 while a replay runs). On a continuing stream, audio counts as sent
-(`actual_send`) only when a socket first receives it, so audio waiting in the
-replay log never counts and a replay's re-sends count once. A refused frame,
-and audio a stream accepted but never delivered by the time it closed, are
-recorded as dropped.
+(`actual_send`) as soon as a write puts it on the wire, so a final that
+arrives before the write returns keeps its timestamps, and it is taken back if
+that write fails. Audio waiting in the replay log never counts, a replay's
+re-sends count once, and a frame delivered while the extension stops still
+counts in the final metrics. A refused frame, and audio a stream accepted but
+never delivered by the time it closed, are recorded as dropped. When the
+Router refuses a continuation, the fresh session that follows gets its own
+`max_reconnect_attempts`.
 Audio of a send that fails or is refused counts as dropped, not as sent. An account refusal mid-stream is
 fatal even when audio frames meet the closing session first, and a stop
 prevents any further redial before it waits for in-flight sends.

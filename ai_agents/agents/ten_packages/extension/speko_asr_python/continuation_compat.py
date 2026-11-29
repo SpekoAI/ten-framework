@@ -62,17 +62,28 @@ class ClientWebSocketResponse:
         # A write met the peer's completed close: clean, whatever this side
         # does with the socket afterwards.
         self._peer_closed_ok = False
-        # Called with the size of each audio write the socket accepted.
+        # Called with the size of each audio write as it goes on the wire
+        # (a final for it can arrive before the write returns), and again
+        # with on_unsent when that write failed after all.
         self.on_sent: Callable[[int], None] | None = None
+        self.on_unsent: Callable[[int], None] | None = None
         # Set when the peer ended the socket with a complete close handshake
         # (ConnectionClosedOK) before this side closed it or failed a write.
         self.clean_close = False
 
     async def send_bytes(self, data: bytes) -> None:
+        if self.on_sent is not None:
+            self.on_sent(len(data))
+        try:
+            await self._send(data)
+        except BaseException:
+            if self.on_unsent is not None:
+                self.on_unsent(len(data))
+            raise
+
+    async def _send(self, data: bytes) -> None:
         try:
             await self._connection.send(data)
-            if self.on_sent is not None:
-                self.on_sent(len(data))
         except ConnectionClosed as error:
             # A peer's completed close met by this write is still clean.
             if isinstance(error, ConnectionClosedOK):

@@ -57,6 +57,9 @@ class SpekoContinuationError(SpekoRouterError):
     refused route) proves nothing about a fresh session, which classifies
     its own handshake."""
 
+    # The Router refused a continuation dial outright: no outage spent it.
+    refused = False
+
 
 class SpekoCommitTimeout(SpekoRouterError):
     """input.commit got no transcript.final; the session itself is intact."""
@@ -222,6 +225,10 @@ class SpekoASRClient:
         # The furthest stream position any socket of the session received.
         self._delivered_high = 0
         self._undelivered_at_close = 0
+        # The write being sent: (delivered high before it, bytes it counted).
+        self._in_flight: tuple[int, int] | None = None
+        # A continuation dial was refused outright (not an outage).
+        self._refused = False
         self._early_answers: dict[str, None] = {}
 
     def stop_redials(self) -> None:
@@ -282,6 +289,7 @@ class SpekoASRClient:
         records where they end only once the write returns; until then its
         delivered position is where they start."""
         session = self._session
+        self._in_flight = None
         if session is None:
             return
         # pylint: disable-next=protected-access
@@ -290,13 +298,25 @@ class SpekoASRClient:
         if end <= self._delivered_high:
             return
         new = end - max(start, self._delivered_high)
+        self._in_flight = (self._delivered_high, new)
         self._delivered_high = end
         if self.on_delivered is not None:
             self.on_delivered(new)
 
+    def _unsent(self, _size: int) -> None:
+        """The write _sent counted failed: take its new bytes back. They
+        stay in the replay log and count when a socket does get them."""
+        in_flight, self._in_flight = self._in_flight, None
+        if in_flight is None:
+            return
+        self._delivered_high, new = in_flight
+        if self.on_delivered is not None:
+            self.on_delivered(-new)
+
     def _adapter(self, connection: ClientConnection) -> ClientWebSocketResponse:
         adapter = ClientWebSocketResponse(connection)
         adapter.on_sent = self._sent
+        adapter.on_unsent = self._unsent
         return adapter
 
     @property
@@ -446,9 +466,10 @@ class SpekoASRClient:
             if event.get("type") == "error":
                 error = event.get("error")
                 error = error if isinstance(error, dict) else {}
-                raise DialRefused(
-                    str(error.get("code") or ""), error.get("retryable") is True
-                )
+                retryable = error.get("retryable") is True
+                if not retryable:
+                    self._refused = True
+                raise DialRefused(str(error.get("code") or ""), retryable)
             if (
                 event.get("type") != "session.ready"
                 or not isinstance(event.get("request_id"), str)
@@ -716,6 +737,9 @@ class SpekoASRClient:
                     await self._dispatch({"type": kind, **data})
         except GatewayError as caught:
             error = _session_error(caught)
+            if isinstance(error, SpekoContinuationError):
+                # The Router refused to continue: an answer, not an outage.
+                error.refused = self._refused
         except SpekoRouterError as caught:
             error = caught
         except Exception as caught:  # pragma: no cover - transport-specific
