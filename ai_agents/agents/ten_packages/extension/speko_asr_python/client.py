@@ -213,7 +213,38 @@ class SpekoASRClient:
         # Set while a continuing session owns the stream: it replays its
         # audio log into a new session when the socket drops.
         self._session: ContinuingSpeechSession | None = None
+        # Why the continuing session's reader ended, once it has.
+        self._failure: SpekoRouterError | None = None
         self._early_answers: dict[str, None] = {}
+
+    def stop_redials(self) -> None:
+        """Called when the owner stops or replaces this client, before it
+        waits for anything: from here no redial opens a socket."""
+        self._closing = True
+
+    async def _session_failure(self, error: GatewayError) -> SpekoRouterError:
+        """The error for a send or commit the continuing session refused.
+
+        A session that failed closes itself before its reader reports why;
+        a write that meets it closed in between waits for that report, so
+        the stream ends with its real cause (an account refusal is fatal)
+        rather than with a plain closed session."""
+        session, task = self._session, self._listener_task
+        closed = session is not None and (
+            session._closed  # pylint: disable=protected-access
+            or session._ended  # pylint: disable=protected-access
+        )
+        if (
+            closed
+            and not self._closing
+            and task is not None
+            and task is not asyncio.current_task()
+        ):
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
+            except (asyncio.TimeoutError, Exception):
+                pass
+        return self._failure or _session_error(error)
 
     @property
     def continuing(self) -> bool:
@@ -410,7 +441,7 @@ class SpekoASRClient:
             try:
                 await self._session.send_audio(audio)
             except GatewayError as error:
-                raise _session_error(error) from error
+                raise await self._session_failure(error) from error
         else:
             await self._ws.send(audio)
         if audio:
@@ -501,7 +532,7 @@ class SpekoASRClient:
         except BaseException as error:
             self._pending_commits.pop(pending.commit_id, None)
             if isinstance(error, GatewayError):
-                raise _session_error(error) from error
+                raise await self._session_failure(error) from error
             raise
         if commit_id is None or pending.answered.done():
             # Answered in order (or already, by the next final).
@@ -629,6 +660,7 @@ class SpekoASRClient:
         except Exception as caught:  # pragma: no cover - transport-specific
             error = SpekoRouterError("relay_error", str(caught), retryable=True)
         finally:
+            self._failure = error
             await self._end(error)
 
     async def _dispatch(self, event: dict[str, Any]) -> None:

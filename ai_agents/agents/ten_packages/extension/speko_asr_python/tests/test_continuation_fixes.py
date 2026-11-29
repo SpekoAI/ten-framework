@@ -291,3 +291,17 @@ async def test_a_stop_during_the_backoff_opens_no_new_socket():
         await client.close()
         await asyncio.sleep(0.6)
     assert len(fake.dials) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_clean_close_on_the_first_replay_write_stays_clean():
+    # _resume's first write meets the peer's completed close, then the
+    # session closes that socket itself before the reader sees it end.
+    ok = ConnectionClosedOK(Close(1000, ""), Close(1000, ""), True)
+    adapter = ClientWebSocketResponse(ClosingConnection(ok))
+    with pytest.raises(ConnectionResetError):
+        await adapter.send_bytes(b"\x00\x00")
+    await adapter.close()
+    async for _ in adapter:
+        pass
+    assert adapter.clean_close is True

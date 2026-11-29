@@ -59,6 +59,9 @@ class ClientWebSocketResponse:
         self._connection = connection
         self._closed_here = False
         self._send_failed = False
+        # A write met the peer's completed close: clean, whatever this side
+        # does with the socket afterwards.
+        self._peer_closed_ok = False
         # Set when the peer ended the socket with a complete close handshake
         # (ConnectionClosedOK) before this side closed it or failed a write.
         self.clean_close = False
@@ -68,7 +71,9 @@ class ClientWebSocketResponse:
             await self._connection.send(data)
         except ConnectionClosed as error:
             # A peer's completed close met by this write is still clean.
-            if not isinstance(error, ConnectionClosedOK):
+            if isinstance(error, ConnectionClosedOK):
+                self._peer_closed_ok = True
+            else:
                 self._send_failed = True
             raise ConnectionResetError("Speko ASR socket closed") from error
 
@@ -79,7 +84,9 @@ class ClientWebSocketResponse:
             )
         except ConnectionClosed as error:
             # A peer's completed close met by this write is still clean.
-            if not isinstance(error, ConnectionClosedOK):
+            if isinstance(error, ConnectionClosedOK):
+                self._peer_closed_ok = True
+            else:
                 self._send_failed = True
             raise ConnectionResetError("Speko ASR socket closed") from error
 
@@ -120,7 +127,7 @@ class ClientWebSocketResponse:
             pass
         except ConnectionClosed:
             clean = False
-        self.clean_close = (
+        self.clean_close = self._peer_closed_ok or (
             clean and not self._closed_here and not self._send_failed
         )
         # A clean or broken close alike ends the session's socket.
