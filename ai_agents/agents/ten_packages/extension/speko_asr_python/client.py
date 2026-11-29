@@ -225,7 +225,7 @@ class SpekoASRClient:
         # The furthest stream position any socket of the session received.
         self._delivered_high = 0
         self._undelivered_at_close = 0
-        # The write being sent: (delivered high before it, bytes it counted).
+        # The write on the wire: (stream position it ends at, new bytes).
         self._in_flight: tuple[int, int] | None = None
         # A continuation dial was refused outright (not an outage).
         self._refused = False
@@ -284,10 +284,23 @@ class SpekoASRClient:
         # pylint: disable-next=protected-access
         return session._appended if session is not None else 0
 
+    def in_flight_bytes(self) -> int:
+        """New audio of the write on the wire now: a result can arrive for it
+        before the write returns, but it is not delivered yet."""
+        return self._in_flight[1] if self._in_flight is not None else 0
+
+    def unfinalized_span_ms(self) -> tuple[int, int]:
+        """(from, to) on the stream timeline: the audio a continuation would
+        replay, which no final has covered yet."""
+        session = self._session
+        if session is None:
+            return (0, 0)
+        # pylint: disable=protected-access
+        return (session._ms(session._trim), session._ms(session._appended))
+
     def _sent(self, size: int) -> None:
-        """A socket of the continuing session got size bytes. The session
-        records where they end only once the write returns; until then its
-        delivered position is where they start."""
+        """A write of size bytes started on a socket of the continuing
+        session. Only its new bytes (past what any socket got) are noted."""
         session = self._session
         self._in_flight = None
         if session is None:
@@ -295,27 +308,28 @@ class SpekoASRClient:
         # pylint: disable-next=protected-access
         start = session._delivered
         end = start + size
-        if end <= self._delivered_high:
+        if end > self._delivered_high:
+            self._in_flight = (end, end - max(start, self._delivered_high))
+
+    def _written(self, _size: int) -> None:
+        """The write completed: its new bytes are delivered and count."""
+        in_flight, self._in_flight = self._in_flight, None
+        if in_flight is None:
             return
-        new = end - max(start, self._delivered_high)
-        self._in_flight = (self._delivered_high, new)
-        self._delivered_high = end
+        end, new = in_flight
+        self._delivered_high = max(self._delivered_high, end)
         if self.on_delivered is not None:
             self.on_delivered(new)
 
     def _unsent(self, _size: int) -> None:
-        """The write _sent counted failed: take its new bytes back. They
-        stay in the replay log and count when a socket does get them."""
-        in_flight, self._in_flight = self._in_flight, None
-        if in_flight is None:
-            return
-        self._delivered_high, new = in_flight
-        if self.on_delivered is not None:
-            self.on_delivered(-new)
+        """The write failed: nothing counts. Its audio stays in the replay
+        log and counts when a socket does get it."""
+        self._in_flight = None
 
     def _adapter(self, connection: ClientConnection) -> ClientWebSocketResponse:
         adapter = ClientWebSocketResponse(connection)
         adapter.on_sent = self._sent
+        adapter.on_written = self._written
         adapter.on_unsent = self._unsent
         return adapter
 
@@ -728,18 +742,22 @@ class SpekoASRClient:
                         if not self._correlated:
                             # Later commits would go without ids, and their
                             # replays could answer later finalizes.
-                            raise SpekoContinuationError(
+                            refusal = SpekoContinuationError(
                                 "commit_ids_not_echoed",
                                 "Speko ASR continued session does not echo "
                                 "commit ids",
                                 retryable=True,
                             )
+                            # An answer, not an outage: the fresh session
+                            # that follows keeps its own attempt.
+                            refusal.refused = True
+                            raise refusal
                     await self._dispatch({"type": kind, **data})
         except GatewayError as caught:
             error = _session_error(caught)
-            if isinstance(error, SpekoContinuationError):
+            if isinstance(error, SpekoContinuationError) and self._refused:
                 # The Router refused to continue: an answer, not an outage.
-                error.refused = self._refused
+                error.refused = True
         except SpekoRouterError as caught:
             error = caught
         except Exception as caught:  # pragma: no cover - transport-specific

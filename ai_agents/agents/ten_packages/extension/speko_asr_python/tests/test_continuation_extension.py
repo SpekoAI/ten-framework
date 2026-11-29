@@ -679,80 +679,10 @@ def session_frame(audio, session_id):
     return item
 
 
-@pytest.mark.asyncio
-async def test_a_new_session_during_recovery_never_gets_the_old_audio():
-    fake = FakeRelay(drop=drop_at_15)
-    async with relay(fake) as origin:
-        ext, events = extension(origin)
-        ext.RECONNECT_DELAYS = (0.3,)
-        await ext.start_connection()
-        for value in range(1, 16):
-            await ext._handle_audio_frame(
-                ext.ten_env, session_frame(block(value), "A")
-            )
-            await asyncio.sleep(0.005)
-        # The stream is recovering; the caller has moved on to session B.
-        for value in range(16, 31):
-            await ext._handle_audio_frame(
-                ext.ten_env, session_frame(block(value), "B")
-            )
-            await asyncio.sleep(0.005)
-        await asyncio.sleep(1.5)
-        await ext.stop_connection()
-    for result in payloads(events, "asr_result"):
-        session = result["metadata"].get("session_id")
-        for word in result["text"].split():
-            if int(word[1:]) <= 15:
-                assert session == "A", (word, session)
-
-
 def received_ms(fake, connection):
     record = fake.received.get(connection) or []
     totals = [entry[-1] for entry in record if entry[0] == "bytes"]
     return (totals[-1] if totals else 0) * BLOCK_MS // BLOCK
-
-
-@pytest.mark.asyncio
-async def test_a_new_session_after_the_replay_but_before_its_finals_stays_apart():
-    # No final until the stream closes: the replayed A audio is still being
-    # finalized when B's frames arrive, though the replay itself is out.
-    fake = FakeRelay(final_every=1000, drop=drop_at_15)
-    async with relay(fake) as origin:
-        ext, events = extension(origin)
-        ext.RECONNECT_DELAYS = (0.05,)
-        await ext.start_connection()
-        for value in range(1, 16):
-            await ext._handle_audio_frame(
-                ext.ten_env, session_frame(block(value), "A")
-            )
-            await asyncio.sleep(0.005)
-        await wait_until(
-            lambda: len(fake.dials) == 2
-            and ext.client is not None
-            and not ext.client.recovering
-        )
-        for value in range(16, 21):
-            await ext._handle_audio_frame(
-                ext.ten_env, session_frame(block(value), "B")
-            )
-            await asyncio.sleep(0.005)
-        # B's turn ends while connected: its final carries whatever the
-        # stream still had to finalize. (Frames requeued on a new
-        # session.ready go through the consumer first, as TEN's would.)
-        await wait_until(ext.is_connected)
-        while not ext.audio_frames_queue.empty():
-            await ext._handle_audio_frame(
-                ext.ten_env, ext.audio_frames_queue.get_nowait()
-            )
-        await ext.on_data(ext.ten_env, finalize_data("b"))
-        await asyncio.sleep(0.3)
-        await ext.stop_connection()
-    assert any(result["final"] for result in payloads(events, "asr_result"))
-    for result in payloads(events, "asr_result"):
-        session = result["metadata"].get("session_id")
-        for word in result["text"].split():
-            if int(word[1:]) <= 15:
-                assert session == "A", (word, session)
 
 
 @pytest.mark.asyncio
@@ -781,31 +711,6 @@ async def test_audio_a_refused_continuation_never_delivered_is_not_sent():
         await ext.stop_connection()
     delivered = received_ms(fake, 0) + received_ms(fake, 2)
     assert ext.audio_timeline.total_user_audio_duration == delivered
-
-
-@pytest.mark.asyncio
-async def test_a_session_change_mid_replay_keeps_audio_the_first_socket_got():
-    fake = FakeRelay(drop=drop_at_15)
-    async with relay(fake) as origin:
-        ext, _ = extension(origin)
-        ext.RECONNECT_DELAYS = (0.05,)
-        await ext.start_connection()
-        for value in range(1, 16):
-            await ext._handle_audio_frame(
-                ext.ten_env, session_frame(block(value), "A")
-            )
-            await asyncio.sleep(0.005)
-        await wait_until(lambda: len(fake.dials) == 2)
-        # Mid replay: B's frame joins the same stream, after A's audio.
-        await ext._handle_audio_frame(
-            ext.ten_env, session_frame(block(16), "B")
-        )
-        await wait_until(lambda: not ext.client.recovering)
-        await asyncio.sleep(0.3)
-        await ext.stop_connection()
-    # Each 100 ms counted once, however often the replay re-sent it.
-    assert ext.audio_timeline.total_user_audio_duration == 1600
-    assert ext.audio_timeline.total_dropped_audio_duration == 0
 
 
 @pytest.mark.asyncio
@@ -858,8 +763,9 @@ async def test_a_session_change_during_a_redial_is_no_failure_under_a_ceiling():
         await ext._handle_audio_frame(
             ext.ten_env, session_frame(block(16), "B")
         )
-        # The continuation completes; a new session is no reason to spend
-        # another attempt, and the continued stream resets the count.
+        # B abandons A's recovery for a fresh session: a new session is no
+        # reason to spend another attempt, and its session.ready resets the
+        # count.
         await wait_until(lambda: ext._reconnect_attempts == 0, 8.0)
         await ext.stop_connection()
     assert ext._permanent_error is None
@@ -868,29 +774,6 @@ async def test_a_session_change_during_a_redial_is_no_failure_under_a_ceiling():
         for error in payloads(events, "error")
         if error["code"] == int(ModuleErrorCode.FATAL_ERROR.value)
     ]
-
-
-@pytest.mark.asyncio
-async def test_one_final_over_two_sessions_reports_each_part_under_its_own():
-    # No drop at all: the provider finalizes A's and B's words together.
-    fake = FakeRelay(final_every=1000)
-    async with relay(fake) as origin:
-        ext, events = extension(origin)
-        await ext.start_connection()
-        for value, session in [(1, "A"), (2, "A"), (3, "B"), (4, "B")]:
-            await ext._handle_audio_frame(
-                ext.ten_env, session_frame(block(value), session)
-            )
-        await ext.on_data(ext.ten_env, finalize_data("b"))
-        await asyncio.sleep(0.2)
-        await ext.stop_connection()
-    owners = {
-        word: result["metadata"].get("session_id")
-        for result in payloads(events, "asr_result")
-        if result["final"]
-        for word in result["text"].split()
-    }
-    assert owners == {"w1": "A", "w2": "A", "w3": "B", "w4": "B"}
 
 
 @pytest.mark.asyncio
@@ -972,98 +855,6 @@ async def test_stop_during_a_write_keeps_the_frame_the_socket_got(monkeypatch):
     assert received_ms(fake, 0) == 300
     assert ext.audio_timeline.total_user_audio_duration == 300
     assert ext.audio_timeline.total_dropped_audio_duration == 0
-
-
-def two_session_extension(continuing):
-    """An extension that has sent 100 ms for session A, then 100 ms for B."""
-    ext, events = extension("https://router.speko.dev")
-    accepted = [0, BLOCK]
-
-    async def send_audio(audio):
-        if continuing:
-            ext._count_delivered(len(audio))
-
-    ext.client = MagicMock(
-        is_ready=True,
-        continuing=continuing,
-        send_audio=AsyncMock(side_effect=send_audio),
-        accepted_bytes=MagicMock(side_effect=lambda: accepted.pop(0)),
-        delivered_bytes=MagicMock(return_value=2 * BLOCK),
-        close=AsyncMock(),
-    )
-    return ext, events
-
-
-async def send_as(ext, session):
-    ext.session_id = session
-    ext.metadata = {"session_id": session}
-    assert await ext.send_audio(frame(block(1)), session)
-
-
-@pytest.mark.asyncio
-async def test_an_untimed_final_goes_by_its_covered_ms_not_the_socket():
-    ext, events = two_session_extension(continuing=True)
-    await send_as(ext, "A")
-    await send_as(ext, "B")
-    # The socket is already in B's audio; this final covers A's 100 ms only.
-    await ext._on_router_event(
-        {"type": "transcript.final", "text": "a", "covered_ms": 100}
-    )
-    (result,) = payloads(events, "asr_result")
-    assert result["metadata"]["session_id"] == "A"
-
-
-def seg(text, start, end):
-    return {"text": text, "start_ms": start, "end_ms": end}
-
-
-@pytest.mark.asyncio
-async def test_a_split_final_keeps_ids_and_ttlw_with_their_sessions():
-    ext, events = two_session_extension(continuing=False)
-    await send_as(ext, "A")
-    await send_as(ext, "B")
-    await ext._on_router_event({"type": "transcript.delta", "text": "b"})
-    b_interim = payloads(events, "asr_result")[0]
-    assert b_interim["metadata"]["session_id"] == "B"
-    ext.last_finalize_time = asyncio.get_running_loop().time()
-    await ext._on_router_event(
-        {
-            "type": "transcript.final",
-            "text": "a b",
-            "segments": [seg("a", 0, 100), seg("b", 100, 200)],
-        }
-    )
-    a_final, b_final = payloads(events, "asr_result")[1:]
-    assert a_final["metadata"]["session_id"] == "A"
-    assert b_final["metadata"]["session_id"] == "B"
-    # B's final continues B's interim; A's part never takes B's id.
-    assert b_final["id"] == b_interim["id"]
-    assert a_final["id"] != b_interim["id"]
-    ttlw = [
-        payload
-        for kind, payload in events
-        if kind == "metrics" and "ttlw" in payload.get("metrics", {})
-    ]
-    assert [payload["metadata"]["session_id"] for payload in ttlw] == ["B"]
-
-
-@pytest.mark.asyncio
-async def test_a_split_final_keeps_untimed_words_and_places_straddlers():
-    ext, events = two_session_extension(continuing=False)
-    await send_as(ext, "A")
-    await send_as(ext, "B")
-    await ext._on_router_event(
-        {
-            "type": "transcript.final",
-            "text": "a hmm b c",
-            # "hmm" has no segment; "b c" starts in A but lies mostly in B.
-            "segments": [seg("a", 0, 60), seg("b c", 90, 200)],
-        }
-    )
-    results = payloads(events, "asr_result")
-    assert [
-        (result["metadata"]["session_id"], result["text"]) for result in results
-    ] == [("A", "a hmm"), ("B", "b c")]
 
 
 @pytest.mark.asyncio
@@ -1154,3 +945,205 @@ async def test_a_final_before_the_write_returns_keeps_its_duration(monkeypatch):
         await ext.stop_connection()
     finals = [r for r in payloads(events, "asr_result") if r["final"]]
     assert finals and finals[0]["words"][0]["duration_ms"] == 100
+
+
+def finalize_as(finalize_id, session_id):
+    data = Data.create("asr_finalize")
+    data.set_property_string("finalize_id", finalize_id)
+    data.set_property_from_json(
+        "metadata", json.dumps({"session_id": session_id})
+    )
+    return data
+
+
+def gap_errors(events):
+    return [
+        error
+        for error in payloads(events, "error")
+        if (error.get("vendor_info") or {}).get("code") == "session_gap"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_session_change_ends_the_relay_session_and_starts_fresh():
+    fake = FakeRelay(final_every=1000)
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        await ext.start_connection()
+        for value, session in [(v, "A") for v in range(1, 6)] + [
+            (v, "B") for v in range(6, 11)
+        ]:
+            await ext._handle_audio_frame(
+                ext.ten_env, session_frame(block(value), session)
+            )
+            await asyncio.sleep(0.005)
+        await ext.on_data(ext.ten_env, finalize_as("b", "B"))
+        await asyncio.sleep(0.2)
+        await ext.stop_connection()
+    # Two relay sessions, the second a fresh one with B's audio only.
+    assert len(fake.dials) == 2
+    assert json.loads(fake.dials[1].configure)["continuation"] == {}
+    assert received_ms(fake, 1) == 500
+    owners = {
+        word: result["metadata"].get("session_id")
+        for result in payloads(events, "asr_result")
+        if result["final"]
+        for word in result["text"].split()
+    }
+    assert owners == {f"w{v}": "A" if v <= 5 else "B" for v in range(1, 11)}
+
+
+@pytest.mark.asyncio
+async def test_a_session_change_during_recovery_reports_one_gap_and_starts_fresh():
+    fake = FakeRelay(drop=drop_at_15)
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        ext.RECONNECT_DELAYS = (0.3,)
+        await ext.start_connection()
+        for value in range(1, 16):
+            await ext._handle_audio_frame(
+                ext.ten_env, session_frame(block(value), "A")
+            )
+            await asyncio.sleep(0.005)
+        await wait_until(lambda: ext.client.recovering)
+        for value in range(16, 21):
+            await ext._handle_audio_frame(
+                ext.ten_env, session_frame(block(value), "B")
+            )
+            await asyncio.sleep(0.005)
+        await ext.on_data(ext.ten_env, finalize_as("b", "B"))
+        await asyncio.sleep(0.5)
+        await ext.stop_connection()
+    # The recovery is abandoned: no dial continues A's stream.
+    assert all(
+        json.loads(dial.configure)["continuation"] == {} for dial in fake.dials
+    )
+    assert len(gap_errors(events)) == 1
+    assert received_ms(fake, 1) == 500
+    for result in payloads(events, "asr_result"):
+        session = result["metadata"].get("session_id")
+        for word in result["text"].split():
+            assert (session == "A") == (int(word[1:]) <= 15), (word, session)
+
+
+@pytest.mark.asyncio
+async def test_one_result_id_sequence_per_ten_session():
+    fake = FakeRelay(final_every=1000)
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        await ext.start_connection()
+        await ext._handle_audio_frame(ext.ten_env, session_frame(block(1), "A"))
+        await asyncio.sleep(0.05)
+        await ext.on_data(ext.ten_env, finalize_as("a1", "A"))
+        await ext._handle_audio_frame(ext.ten_env, session_frame(block(2), "A"))
+        await asyncio.sleep(0.05)
+        # A's second turn ends with the session: its final drains under A.
+        await ext._handle_audio_frame(ext.ten_env, session_frame(block(3), "B"))
+        await asyncio.sleep(0.05)
+        await ext.on_data(ext.ten_env, finalize_as("b", "B"))
+        await asyncio.sleep(0.2)
+        await ext.stop_connection()
+    results = {
+        (result["text"], result["final"]): result
+        for result in payloads(events, "asr_result")
+    }
+    first, second = results[("w1", True)], results[("w2", True)]
+    assert second["metadata"]["session_id"] == "A"
+    assert second["id"] == results[("w2", False)]["id"] != first["id"]
+    b_ids = {
+        result["id"]
+        for result in payloads(events, "asr_result")
+        if result["metadata"].get("session_id") == "B"
+    }
+    assert b_ids and not b_ids & {first["id"], second["id"]}
+
+
+@pytest.mark.asyncio
+async def test_untimed_finals_end_at_their_covered_ms():
+    ext, events = extension("https://router.speko.dev")
+
+    async def send_audio(audio):
+        ext._count_delivered(len(audio))
+
+    ext.client = MagicMock(
+        is_ready=True,
+        continuing=True,
+        recovering=False,
+        send_audio=AsyncMock(side_effect=send_audio),
+        accepted_bytes=MagicMock(return_value=0),
+        delivered_bytes=MagicMock(return_value=0),
+        in_flight_bytes=MagicMock(return_value=0),
+        close=AsyncMock(),
+    )
+    assert await ext.send_audio(frame(block(1)), "s")
+    assert await ext.send_audio(frame(block(2)), "s")
+    for text, covered in [("a", 100), ("b", 200)]:
+        await ext._on_router_event(
+            {"type": "transcript.final", "text": text, "covered_ms": covered}
+        )
+    assert [
+        (result["start_ms"], result["duration_ms"])
+        for result in payloads(events, "asr_result")
+    ] == [(0, 100), (100, 100)]
+
+
+@pytest.mark.asyncio
+async def test_a_continuation_without_commit_ids_leaves_the_fresh_session_its_attempt():
+    fake = FakeRelay(drop=drop_at_15)
+    async with relay(fake) as origin:
+        ext, events = extension(origin, max_reconnect_attempts=1)
+        ext.RECONNECT_DELAYS = (0.05,)
+        await ext.start_connection()
+        first = ext.client
+        # The continuation's session.ready will not promise commit ids.
+        fake.commit_ids = False
+        for value in range(1, 16):
+            await ext.send_audio(frame(block(value)), "s")
+            await asyncio.sleep(0.005)
+        await wait_until(
+            lambda: ext.client is not first and len(fake.dials) >= 3, 5.0
+        )
+        await asyncio.sleep(0.2)
+        await ext.stop_connection()
+    assert ext._permanent_error is None
+    assert json.loads(fake.dials[2].configure)["continuation"] == {}
+
+
+@pytest.mark.asyncio
+async def test_actual_send_never_counts_a_write_in_flight(monkeypatch):
+    from speko_asr_python import continuation_compat
+
+    original = continuation_compat.ClientWebSocketResponse._send
+    in_write, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def send(self, data):
+        calls.append(len(data))
+        if len(calls) == 2:
+            in_write.set()
+            await release.wait()
+            raise ConnectionResetError("Speko ASR socket closed")
+        await original(self, data)
+
+    monkeypatch.setattr(
+        continuation_compat.ClientWebSocketResponse, "_send", send
+    )
+    fake = FakeRelay()
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        ext.RECONNECT_DELAYS = (0.05,)
+        await ext.start_connection()
+        await ext.send_audio(frame(block(1)), "s")
+        await asyncio.sleep(0.05)
+        writing = asyncio.create_task(ext.send_audio(frame(block(2)), "s"))
+        await in_write.wait()
+        # The write hangs: its audio is in flight, not delivered.
+        samples = [ext.audio_timeline.total_user_audio_duration]
+        release.set()
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+            samples.append(ext.audio_timeline.total_user_audio_duration)
+        await writing
+        await ext.stop_connection()
+    assert samples[0] == 100
+    assert samples == sorted(samples)

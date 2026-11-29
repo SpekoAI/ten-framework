@@ -4,10 +4,12 @@
 # See the LICENSE file for more information.
 #
 import asyncio
+import contextlib
 import copy
 import json
 import re
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -66,44 +68,6 @@ _SECRET_PREFIX = re.compile(
     r"(?:sk|pk|rk|ak|ghp|gho|ghs|ghu|xox[a-z]?|eyj|key|token|secret|bearer"
     r"|api|auth|pat)(?:[-_./]|$)"
 )
-
-
-def _normal(token: str) -> str:
-    return token.casefold().strip(".,;:!?\"'()[]{}«»“”‘’…-")
-
-
-def _split_text(text: str, segments: list[str]) -> list[list[str]] | None:
-    """The final's tokens split along its segments, in order: each segment
-    takes its own words and the untimed tokens after them (the first one
-    also those before it). None when the segments' words do not appear in
-    the text in order."""
-    tokens = text.split()
-    normal = [_normal(token) for token in tokens]
-    starts = []
-    at = 0
-    for segment in segments:
-        words = [_normal(word) for word in segment.split() if _normal(word)]
-        if not words:
-            starts.append(at)
-            continue
-        found = None
-        for index in range(at, len(tokens) - len(words) + 1):
-            window = [word for word in normal[index:] if word][: len(words)]
-            if normal[index] and window == words:
-                found = index
-                break
-        if found is None:
-            return None
-        starts.append(found)
-        taken = 0
-        at = found
-        while taken < len(words) and at < len(tokens):
-            if normal[at]:
-                taken += 1
-            at += 1
-    starts[0] = 0
-    bounds = starts[1:] + [len(tokens)]
-    return [tokens[start:end] for start, end in zip(starts, bounds)]
 
 
 def _safe_route(route: Any) -> dict[str, str]:
@@ -166,11 +130,14 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         self._route: dict[str, Any] = {}
         # Session of the frames held while disconnected; one session at a time.
         self._buffered_session: str | None = None
-        # (provider position ms, session_id, metadata) where each session's
-        # audio starts on the provider timeline, oldest first.
-        self._session_marks: list[
-            tuple[int, str | None, dict[str, Any], str]
-        ] = []
+        # The TEN session whose audio the current continuing stream carries:
+        # a continuation never crosses a session_id change.
+        self._stream_session: str | None = None
+        # Epochs of streams finishing at a session change: their last finals
+        # are still reported, under the session they belong to.
+        self._draining_epochs: set[int] = set()
+        # Bytes of a plain session's write on the wire now.
+        self._writing_bytes = 0
         # Base _connection_lock -> swap -> I/O. Callbacks never acquire these
         # locks: connect/close/commit may themselves be awaiting a callback.
         self._swap_lock = asyncio.Lock()
@@ -269,6 +236,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             self._detach_client()
             await self._close_retired_clients()
             self._provider_origin_ms = self._vendor_audio_duration()
+            self._stream_session = None
             self._commit_boundary_ms = None
             self._final_cursor_ms = (
                 self.audio_timeline.get_total_user_audio_duration()
@@ -277,8 +245,18 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             epoch = self._connection_epoch
 
             async def on_event(event: dict[str, Any]) -> None:
-                if epoch == self._connection_epoch and not self.stopped:
+                if self.stopped:
+                    return
+                if epoch == self._connection_epoch:
                     await self._on_router_event(event)
+                elif epoch in self._draining_epochs and event.get("type") in {
+                    "transcript.delta",
+                    "transcript.final",
+                }:
+                    # The last results of a stream ended by a session change.
+                    await self._send_transcript(
+                        event, final=event.get("type") == "transcript.final"
+                    )
 
             async def on_disconnect(error: SpekoRouterError | None) -> None:
                 if epoch == self._connection_epoch and not self.stopped:
@@ -464,6 +442,9 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         # Coupled to TEN's serialized consumer so metadata cannot change during
         # a finalize handshake. Keep all base buffering/TTFW accounting intact.
         async with self._input_lock:
+            # Before metadata moves to the frame's session: the ending stream's
+            # last results still report under the session they belong to.
+            await self._end_stream_on_session_change(frame)
             async with self._metadata_lock:
                 if self.stopped:
                     return
@@ -499,6 +480,58 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                         self.buffered_frames_size -= dropped_size
                         self._record_dropped_audio(dropped_size)
                 await super()._handle_audio_frame(ten_env, frame)
+
+    async def _end_stream_on_session_change(self, frame: AudioFrame) -> None:
+        """A continuation never crosses a TEN session_id change. The stream
+        of the previous session is finished normally (its last finals are
+        reported under it) and its replay log goes with it; the new session
+        gets a fresh stream. A stream still recovering from a drop is
+        abandoned instead, with one non-fatal session_gap for the audio no
+        final covered."""
+        session = self._frame_session_id(frame)
+        client = self.client
+        if (
+            self.stopped
+            or session is None
+            or self._stream_session is None
+            or session == self._stream_session
+            or client is None
+            or client.continuing is not True
+        ):
+            return
+        epoch = self._connection_epoch
+        gap = None
+        if client.recovering is True:
+            from_ms, to_ms = client.unfinalized_span_ms()
+            if to_ms > from_ms:
+                gap = (
+                    self._map_start(self._provider_origin_ms + from_ms),
+                    from_ms,
+                    to_ms,
+                )
+        self._draining_epochs.add(epoch)
+        try:
+            async with self._swap_lock:
+                if epoch != self._connection_epoch:
+                    return
+                self._detach_client()
+                # A recovering client closes without a drain; its audio that
+                # no socket got is recorded as dropped.
+                await self._close_retired_clients(drain=True)
+        finally:
+            self._draining_epochs.discard(epoch)
+        self._stream_session = None
+        if gap is not None:
+            start, from_ms, to_ms = gap
+            await self._send_gap(
+                start,
+                self.audio_timeline.get_total_user_audio_duration(),
+                from_ms,
+                to_ms,
+            )
+        # The new TEN session's results start their own id sequence.
+        self.uuid = self._get_uuid()
+        await self._ensure_connection()
 
     def _drop_buffered_frames(self) -> None:
         dropped = []
@@ -609,20 +642,11 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                     return False
                 client = self.client
                 assert client is not None
-                # On the timeline before the send: a final for this audio can
-                # be handled while the send is still awaited, and must find
-                # its audio there. Audio of a failed send counts too: the next
-                # session's clock starts after it, as the caller's does.
-                # Compute each increment from cumulative bytes, not separately
-                # rounded frame durations (notably for 44.1 kHz input).
                 if client.continuing is True:
-                    # Its audio is counted as a socket first gets it
-                    # (_count_delivered), never while it only waits in the
-                    # replay log.
-                    self._mark_session(
-                        self._provider_origin_ms
-                        + self._audio_duration_ms(client.accepted_bytes())
-                    )
+                    # Its audio is counted once a socket's write of it
+                    # completed (_count_delivered), never while it waits in
+                    # the replay log or is in flight.
+                    self._stream_session = self.session_id
                     try:
                         await client.send_audio(audio)
                     except BaseException:
@@ -630,16 +654,19 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                         self._record_dropped_audio(len(audio))
                         raise
                     return epoch == self._connection_epoch
-                self._mark_session(self._vendor_audio_duration())
-                # Counted before the send: a final for this audio can be
-                # handled while the send is still awaited. A send that fails
-                # takes it back, as audio that never reached a provider.
-                added_ms = self._count_sent_audio(audio)
+                # Counted once the write completed. A final for this audio can
+                # be handled while the send is still awaited: it is mapped
+                # with the write in flight (_audio_in_flight). A failed send
+                # is audio no provider got.
+                self._writing_bytes = len(audio)
                 try:
                     await client.send_audio(audio)
                 except BaseException:
-                    self._uncount_sent_audio(len(audio), added_ms)
+                    self._record_dropped_audio(len(audio))
                     raise
+                finally:
+                    self._writing_bytes = 0
+                self._count_sent_audio(audio)
                 return epoch == self._connection_epoch
         except Exception as caught:
             error = self._router_error(caught)
@@ -650,14 +677,11 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         return False
 
     def _count_delivered(self, size: int) -> None:
-        """A continuing session's socket got size bytes of audio for the
-        first time (replays of audio already delivered never count)."""
-        # Counted during stop too: on_stop reports actual_send after the
-        # connection is closed, in-flight writes included.
-        if size >= 0:
+        """A continuing session's socket completed a write of size bytes of
+        audio no socket had before (replays never count again). Counted
+        during stop too: on_stop reports actual_send after the close."""
+        if size > 0:
             self._count_sent_bytes(size)
-        else:
-            self._take_back_sent(-size)
 
     def _count_sent_audio(self, audio: bytes) -> int:
         return self._count_sent_bytes(len(audio))
@@ -672,24 +696,28 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         self.audio_timeline.add_user_audio(added_ms)
         return added_ms
 
-    def _uncount_sent_audio(self, size: int, added_ms: int) -> None:
-        """Take counted audio back off the sent total (actual_send) and the
-        timeline's latest user audio, and record it as dropped: it exists
-        in the caller's audio but no provider got it."""
-        self._sent_audio_bytes = max(0, self._sent_audio_bytes - size)
-        self._total_audio_bytes = max(0, self._total_audio_bytes - size)
-        self._take_back_user_audio(added_ms)
-        self._record_dropped_audio(size)
-
-    def _take_back_sent(self, size: int) -> None:
-        """A continuing session's write that was counted failed: off the sent
-        total again. Its audio stays in the replay log, so it is not dropped."""
-        before_ms = self._audio_duration_ms(self._sent_audio_bytes)
-        self._sent_audio_bytes = max(0, self._sent_audio_bytes - size)
-        self._total_audio_bytes = max(0, self._total_audio_bytes - size)
-        self._take_back_user_audio(
-            before_ms - self._audio_duration_ms(self._sent_audio_bytes)
-        )
+    @contextlib.contextmanager
+    def _audio_in_flight(self) -> Iterator[None]:
+        """The timeline with the audio of the write on the wire now, while a
+        result is mapped: a result can arrive before its write returns. Use
+        it without an await inside, so actual_send never counts that audio."""
+        size = self._writing_bytes
+        client = self.client
+        if client is not None and client.continuing is True:
+            pending = client.in_flight_bytes()
+            size = pending if type(pending) is int and pending > 0 else 0
+        added = 0
+        if size:
+            before = self._audio_duration_ms(self._sent_audio_bytes)
+            added = (
+                self._audio_duration_ms(self._sent_audio_bytes + size) - before
+            )
+            self.audio_timeline.add_user_audio(added)
+        try:
+            yield
+        finally:
+            if added:
+                self._take_back_user_audio(added)
 
     def _take_back_user_audio(self, added_ms: int) -> None:
         timeline = self.audio_timeline
@@ -999,89 +1027,54 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         if not isinstance(late, dict):
             late = None
         words: list[ASRWord] = []
-        if segments:
-            if late is None:
-                first = min(start for start, _, _ in segments)
-                # Most providers keep a stream clock, which places audio sent
-                # after a commit at or past its boundary. The first segment
-                # after a commit that would fall before it comes from a clock
-                # restarted at the commit, whatever the earlier finals held.
-                if (
-                    self._commit_boundary_ms is not None
-                    and self._provider_origin_ms + first
-                    < self._commit_boundary_ms
-                ):
-                    self._provider_origin_ms = self._commit_boundary_ms
-                self._commit_boundary_ms = None
-                origin = self._provider_origin_ms
-            else:
-                origin = late["provider_origin_ms"]
-            for start, end, word in segments:
-                mapped_start = self._map_start(origin + start)
-                mapped_end = self.audio_timeline.get_audio_duration_before_time(
-                    origin + end
-                )
-                words.append(
-                    ASRWord(
-                        word=word,
-                        start_ms=mapped_start,
-                        duration_ms=max(0, mapped_end - mapped_start),
-                        stable=final,
+        # Mapped with the write in flight: no await until the result is built.
+        with self._audio_in_flight():
+            timeline = self.audio_timeline
+            if segments:
+                if late is None:
+                    first = min(start for start, _, _ in segments)
+                    # Most providers keep a stream clock, which places audio
+                    # sent after a commit at or past its boundary. The first
+                    # segment after a commit that would fall before it comes
+                    # from a clock restarted at the commit, whatever the
+                    # earlier finals held.
+                    if (
+                        self._commit_boundary_ms is not None
+                        and self._provider_origin_ms + first
+                        < self._commit_boundary_ms
+                    ):
+                        self._provider_origin_ms = self._commit_boundary_ms
+                    self._commit_boundary_ms = None
+                    origin = self._provider_origin_ms
+                else:
+                    origin = late["provider_origin_ms"]
+                for start, end, word in segments:
+                    mapped_start = self._map_start(origin + start)
+                    mapped_end = timeline.get_audio_duration_before_time(
+                        origin + end
                     )
-                )
-            start_ms = min(word.start_ms for word in words)
-            end_ms = max(word.start_ms + word.duration_ms for word in words)
-            if late is None:
-                # A segment belongs where most of it lies: its midpoint.
-                owners = [
-                    self._session_at(origin + (start + end) // 2)
-                    for start, end, _ in segments
-                ]
-                if any(
-                    owner is not None and owner[0] != self.session_id
-                    for owner in owners
-                ):
-                    # The audio belongs (in part) to an earlier session:
-                    # report each part under the session that sent it.
-                    await self._send_parts(
-                        event, final, epoch, text, segments, words, owners
-                    )
-                    if final:
-                        self._final_cursor_ms = max(
-                            self._final_cursor_ms, end_ms
+                    words.append(
+                        ASRWord(
+                            word=word,
+                            start_ms=mapped_start,
+                            duration_ms=max(0, mapped_end - mapped_start),
+                            stable=final,
                         )
-                    return
-        elif late is not None:
-            start_ms, end_ms = late["start_ms"], late["end_ms"]
-        else:
-            start_ms = self._final_cursor_ms
-            end_ms = self.audio_timeline.get_total_user_audio_duration()
-        owner = None
-        client = self.client
-        covered = event.get("covered_ms")
-        if (
-            not segments
-            and late is None
-            and type(covered) is int
-            and covered > 0
-        ):
-            # Untimed, but it says where its audio ends: it belongs there.
-            owner = self._session_at(self._provider_origin_ms + covered - 1)
-            if owner is not None and owner[0] == self.session_id:
-                owner = None
-        elif not segments and late is None and client is not None:
-            if client.continuing is True:
-                # Untimed: it is about the audio the socket just got, which
-                # during a replay is an earlier session's.
-                delivered = client.delivered_bytes()
-                if isinstance(delivered, int) and delivered > 0:
-                    owner = self._session_at(
-                        self._provider_origin_ms
-                        + self._audio_duration_ms(delivered)
-                        - 1
                     )
-                    if owner is not None and owner[0] == self.session_id:
-                        owner = None
+                start_ms = min(word.start_ms for word in words)
+                end_ms = max(word.start_ms + word.duration_ms for word in words)
+            elif late is not None:
+                start_ms, end_ms = late["start_ms"], late["end_ms"]
+            else:
+                start_ms = self._final_cursor_ms
+                covered = event.get("covered_ms")
+                if type(covered) is int and covered > 0:
+                    # Untimed, but it says where its audio ends.
+                    end_ms = timeline.get_audio_duration_before_time(
+                        self._provider_origin_ms + covered
+                    )
+                else:
+                    end_ms = timeline.get_total_user_audio_duration()
         async with self._metadata_lock:
             if self.stopped or epoch != self._connection_epoch:
                 return
@@ -1094,13 +1087,6 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 self.uuid = late["result_id"]
                 self.last_finalize_time = None
                 metadata = copy.deepcopy(late.get("metadata") or {})
-            elif owner is not None:
-                # An earlier session's result: its own id, and no TTLW (that
-                # belongs to the current turn's own final).
-                self.session_id = owner[0]
-                self.uuid = owner[2]
-                self.last_finalize_time = None
-                metadata = copy.deepcopy(owner[1] or {})
             else:
                 metadata = copy.deepcopy(self.metadata or {})
             info = metadata.setdefault("asr_info", {})
@@ -1126,124 +1112,10 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 )
             finally:
                 self.metadata, self.session_id = previous
-                if late is not None or owner is not None:
+                if late is not None:
                     self.uuid, self.last_finalize_time = turn
         if final and late is None:
             self._final_cursor_ms = max(self._final_cursor_ms, end_ms)
-
-    def _mark_session(self, position_ms: int) -> None:
-        """Record that audio from position_ms on the provider timeline (the
-        same domain as origin + a segment's time) belongs to the session
-        whose frame is being sent."""
-        session = self.session_id
-        if self._session_marks and self._session_marks[-1][1] == session:
-            return
-        if self._session_marks:
-            # A new session's results take a new result id: an earlier
-            # session's late results keep its own (recorded in its mark).
-            self.uuid = self._get_uuid()
-        self._session_marks.append(
-            (
-                position_ms,
-                session,
-                copy.deepcopy(self.metadata or {}),
-                self.uuid,
-            )
-        )
-        del self._session_marks[:-MAX_SESSION_MARKS]
-
-    def _session_at(
-        self, position_ms: int
-    ) -> tuple[str | None, dict[str, Any], str] | None:
-        """(session_id, metadata, result id) of the session whose audio is
-        at position_ms on the provider timeline."""
-        owner = None
-        for start, session, metadata, result_id in self._session_marks:
-            if start > position_ms:
-                break
-            owner = (session, metadata, result_id)
-        return owner
-
-    async def _send_parts(
-        self,
-        event: dict[str, Any],
-        final: bool,
-        epoch: int,
-        text: str,
-        segments: list[tuple[int, int, str]],
-        words: list[ASRWord],
-        owners: list[tuple[str | None, dict[str, Any], str] | None],
-    ) -> None:
-        """One result per run of segments from the same session. The final's
-        own text is split along its segments, so words without times stay;
-        when the text cannot be aligned with the segments, the whole final
-        goes to the session most of its audio belongs to."""
-        current = (self.session_id, None, self.uuid)
-        keys = [owner if owner is not None else current for owner in owners]
-        tokens = _split_text(text, [segment[2] for segment in segments])
-        if tokens is None:
-            weight: dict[Any, int] = {}
-            for (start, end, _), key in zip(segments, keys):
-                weight[key[0]] = weight.get(key[0], 0) + max(1, end - start)
-            best = max(weight, key=weight.get)
-            key = next(key for key in keys if key[0] == best)
-            keys = [key] * len(segments)
-            tokens = [text.split()] + [[] for _ in segments[1:]]
-        parts: list[tuple[Any, list[str], list[ASRWord]]] = []
-        for key, part_tokens, word in zip(keys, tokens, words):
-            if parts and parts[-1][0][0] == key[0]:
-                parts[-1][1].extend(part_tokens)
-                parts[-1][2].append(word)
-            else:
-                parts.append((key, list(part_tokens), [word]))
-        async with self._metadata_lock:
-            if self.stopped or epoch != self._connection_epoch:
-                return
-            previous = self.metadata, self.session_id
-            turn = self.uuid, self.last_finalize_time
-            try:
-                for (
-                    (session, metadata, result_id),
-                    part_tokens,
-                    part_words,
-                ) in parts:
-                    if session == previous[1]:
-                        metadata = previous[0]
-                        self.uuid, self.last_finalize_time = turn
-                    else:
-                        # An earlier session's part: its own result id, and
-                        # no TTLW, which is the current turn's.
-                        self.uuid, self.last_finalize_time = result_id, None
-                    metadata = copy.deepcopy(metadata or {})
-                    info = metadata.setdefault("asr_info", {})
-                    if not isinstance(info, dict):
-                        info = metadata["asr_info"] = {}
-                    info.update(vendor=self.vendor(), locked=False)
-                    if event.get("speaker") is not None:
-                        info["speaker"] = event["speaker"]
-                    self.metadata, self.session_id = metadata, session
-                    start = min(word.start_ms for word in part_words)
-                    end = max(
-                        word.start_ms + word.duration_ms for word in part_words
-                    )
-                    await self.send_asr_result(
-                        ASRResult(
-                            text=" ".join(part_tokens),
-                            final=final,
-                            start_ms=start,
-                            duration_ms=max(0, end - start),
-                            language=(
-                                self.config.language if self.config else "en-US"
-                            ),
-                            words=part_words,
-                            metadata=copy.deepcopy(metadata),
-                        )
-                    )
-                    if session == previous[1]:
-                        turn = self.uuid, self.last_finalize_time
-            finally:
-                self.metadata, self.session_id = previous
-                self.uuid, self.last_finalize_time = turn
 
     async def _report_gap(self, event: dict[str, Any]) -> None:
         """The transcript of a span of audio is unreliable after a seam:
@@ -1253,10 +1125,16 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             from_ms, to_ms = int(event["from_ms"]), int(event["to_ms"])
         except (KeyError, TypeError, ValueError):
             return
-        start = self._map_start(self._provider_origin_ms + from_ms)
-        end = self.audio_timeline.get_audio_duration_before_time(
-            self._provider_origin_ms + to_ms
-        )
+        with self._audio_in_flight():
+            start = self._map_start(self._provider_origin_ms + from_ms)
+            end = self.audio_timeline.get_audio_duration_before_time(
+                self._provider_origin_ms + to_ms
+            )
+        await self._send_gap(start, end, from_ms, to_ms)
+
+    async def _send_gap(
+        self, start: int, end: int, from_ms: int, to_ms: int
+    ) -> None:
         message = (
             "Speko ASR transcript may miss or repeat words in "
             f"{start}-{end} ms of user audio after a reconnect"
