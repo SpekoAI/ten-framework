@@ -227,6 +227,8 @@ async def test_redials_share_the_reconnect_ceiling_and_backoff():
     assert len(fake.dials) == 3
     # The backoff schedule, not a fixed retry delay: 0.3 s before the second.
     assert dial_times[2] - dial_times[1] >= 0.3
+    # ... and only that: the session's own retry delay does not add to it.
+    assert dial_times[2] - dial_times[1] < 0.3 + 0.2
     fatal = [
         error
         for error in payloads(events, "error")
@@ -325,3 +327,92 @@ async def test_router_fields_are_sanitized_before_logging():
     (error,) = payloads(events, "error")
     assert "SECRET-MARK" not in json.dumps(error)
     assert error["vendor_info"]["code"] == "invalid"
+
+
+@pytest.mark.asyncio
+async def test_a_final_handled_during_the_send_finds_its_audio_on_the_timeline():
+    ext, events = extension("https://router.speko.dev")
+
+    async def send_audio(_audio):
+        # The reader handles the final for this very audio mid-send.
+        await ext._on_router_event(
+            {
+                "type": "transcript.final",
+                "text": "w",
+                "segments": [{"text": "w", "start_ms": 0, "end_ms": 100}],
+            }
+        )
+
+    ext.client = MagicMock(
+        is_ready=True,
+        continuing=True,
+        send_audio=AsyncMock(side_effect=send_audio),
+    )
+    assert await ext.send_audio(frame(block(1)), "s")
+    (result,) = payloads(events, "asr_result")
+    assert result["words"][0]["duration_ms"] == 100
+
+
+@pytest.mark.asyncio
+async def test_an_account_refusal_met_by_a_continuation_is_fatal():
+    fake = FakeRelay(
+        drop=drop_at_15,
+        refuse=lambda index: (
+            {"code": "authentication_failed", "retryable": False}
+            if index == 1
+            else None
+        ),
+    )
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        ext.RECONNECT_DELAYS = (0.05,)
+        await ext.start_connection()
+        for value in VALUES[:20]:
+            await ext.send_audio(frame(block(value)), "s")
+            await asyncio.sleep(0.005)
+        await wait_until(lambda: ext._permanent_error is not None)
+        await asyncio.sleep(0.3)
+        await ext.stop_connection()
+    assert ext._permanent_error.code == "authentication_failed"
+    assert [
+        (error["code"], error["vendor_info"]["code"])
+        for error in payloads(events, "error")
+    ] == [(int(ModuleErrorCode.FATAL_ERROR.value), "authentication_failed")]
+    # No fresh session after the account was refused.
+    assert len(fake.dials) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_raw_route_never_reaches_error_events_or_logs():
+    ext, events = extension("https://router.speko.dev")
+    ext.client = MagicMock(is_ready=True)
+    ext.ten_env.log_info.reset_mock()
+    for kind in ("session.ready", "session.continued"):
+        await ext._on_router_event(
+            {
+                "type": kind,
+                "request_id": "req_1",
+                "route": {
+                    "provider": "p\nSECRET-MARK",
+                    "model": "m",
+                    "SECRET-MARK key": "x",
+                },
+                "replayed_ms": 0,
+            }
+        )
+        await ext._on_router_event(
+            {"type": "session.gap", "from_ms": 0, "to_ms": 100}
+        )
+    logged = [
+        str(call.args[0])
+        for method in (
+            ext.ten_env.log_info,
+            ext.ten_env.log_warn,
+            ext.ten_env.log_error,
+        )
+        for call in method.call_args_list
+    ]
+    assert payloads(events, "error")
+    assert "SECRET-MARK" not in json.dumps(events)
+    assert not any("SECRET-MARK" in line for line in logged)
+    assert ext._route == {"provider": "invalid", "model": "m"}

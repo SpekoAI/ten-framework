@@ -53,6 +53,20 @@ def _safe_field(value: Any) -> str:
     return text if _SAFE_FIELD.fullmatch(text) else "invalid"
 
 
+def _safe_route(route: Any) -> dict[str, str]:
+    """The Router's route with only identifier-like keys and values: it is
+    logged and reported in vendor metadata on every error."""
+    if not isinstance(route, dict):
+        return {}
+    safe = {}
+    for key, value in route.items():
+        if isinstance(key, str) and _SAFE_FIELD.fullmatch(key):
+            text = _safe_field(value)
+            if text:
+                safe[key] = text
+    return safe
+
+
 FATAL_ROUTER_CODES = frozenset(
     {
         "authentication_failed",
@@ -514,9 +528,10 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                     return False
                 client = self.client
                 assert client is not None
-                await client.send_audio(audio)
-                if epoch != self._connection_epoch:
-                    return False
+                # On the timeline before the send: a final for this audio can
+                # be handled while the send is still awaited, and must find
+                # its audio there. Audio of a failed send counts too: the next
+                # session's clock starts after it, as the caller's does.
                 # Compute each increment from cumulative bytes, not separately
                 # rounded frame durations (notably for 44.1 kHz input).
                 before_ms = self._audio_duration_ms(self._sent_audio_bytes)
@@ -525,7 +540,8 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 self.audio_timeline.add_user_audio(
                     self._audio_duration_ms(self._sent_audio_bytes) - before_ms
                 )
-                return True
+                await client.send_audio(audio)
+                return epoch == self._connection_epoch
         except Exception as caught:
             error = self._router_error(caught)
         finally:
@@ -705,7 +721,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         epoch = self._connection_epoch
         event_type = event.get("type")
         if event_type == "session.ready":
-            self._route = dict(event.get("route", {}))
+            self._route = _safe_route(event.get("route"))
             self._reconnect_attempts = 0
             self.ten_env.log_info(
                 "Speko ASR session.ready: "
@@ -780,7 +796,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                     ModuleErrorCode.NON_FATAL_ERROR,
                 )
         elif event_type in {"session.continued", "session.restarted"}:
-            self._route = dict(event.get("route") or {})
+            self._route = _safe_route(event.get("route"))
             self._reconnect_attempts = 0
             self._commit_boundary_ms = None
             self.ten_env.log_info(

@@ -86,7 +86,9 @@ For an explicit route, set `routing` to
 
 With `params.continuation` on (the default), the first `session.configure`
 carries an empty `continuation` object. When the Router confirms it in
-`session.ready` (`"continuation": true`), a dropped socket no longer loses the
+`session.ready` (`"continuation": true` together with `"commit_ids": true`,
+since a replayed commit without an id could answer a later finalize), a
+dropped socket no longer loses the
 audio sent during the outage. The extension keeps the last 15 seconds of
 audio and its commits in memory, opens a new session with
 `continuation: {of: <previous request_id>, audio_offset_ms: <replay point>}`,
@@ -125,7 +127,10 @@ the same `max_reconnect_attempts` ceiling, which ends in one fatal
 continuation also stops after three attempts or 30 seconds without a session.
 It then reports a non-fatal error and falls back to the reconnect loop, which
 starts a fresh session. A refused continuation is never fatal by itself, even
-for a route error: the fresh session's handshake decides. Router-supplied
+for a route error: the fresh session's handshake decides. Account refusals
+(`authentication_failed`, `insufficient_credit`) stay fatal. A stop during
+recovery opens no new socket. A continued session that stops echoing commit
+ids ends the continuation with a non-fatal error and a fresh session. Router-supplied
 codes, ids and route names are logged only when they look like identifiers.
 The clock-restart check below applies to plain sessions only, since a
 continuing session keeps one timeline across commits and replays. The log is bounded by time, and input that runs more than 45
