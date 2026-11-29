@@ -4,6 +4,7 @@
 # See the LICENSE file for more information.
 #
 import asyncio
+import collections
 import contextlib
 import copy
 import json
@@ -34,6 +35,7 @@ from typing_extensions import override
 
 from .client import (
     LATE_COMMIT_CONTEXT,
+    MAX_ABANDONED_COMMITS,
     SpekoASRClient,
     SpekoCommitTimeout,
     SpekoContinuationError,
@@ -139,6 +141,11 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         # TEN sessions whose frames were followed by another session's, most
         # recent last.
         self._ended_sessions: dict[str, None] = {}
+        # Attribution of the latest commits, which a late answer reports
+        # under (the client holds the same objects).
+        self._commit_contexts: collections.deque[dict[str, Any]] = (
+            collections.deque(maxlen=MAX_ABANDONED_COMMITS + 1)
+        )
         # The current stream's finals carry covered_ms: they move the final
         # cursor, a commit's answer does not move it to all audio sent.
         self._covered_cursor = False
@@ -869,9 +876,9 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                     return
                 client = self.client
                 assert client is not None
-                self._commit_task = asyncio.create_task(
-                    client.commit(self._result_context())
-                )
+                context = self._result_context()
+                self._commit_contexts.append(context)
+                self._commit_task = asyncio.create_task(client.commit(context))
                 try:
                     await self._commit_task
                     acknowledged = True
@@ -1102,15 +1109,22 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         text = str(event.get("text", ""))
         late = event.get(LATE_COMMIT_CONTEXT)
         covered = event.get("covered_ms")
-        if final and late is None and type(covered) is int and covered >= 0:
-            self._covered_cursor = True
+        if final and type(covered) is int and covered >= 0:
+            if late is None:
+                self._covered_cursor = True
             if covered > 0 and not text.strip():
-                # An empty final still says how far the audio is finalized.
+                # An empty final (a late one too) still says how far the
+                # audio is finalized.
+                origin = (
+                    late["provider_origin_ms"]
+                    if isinstance(late, dict)
+                    else self._provider_origin_ms
+                )
                 with self._audio_in_flight():
                     self._final_cursor_ms = max(
                         self._final_cursor_ms,
                         self.audio_timeline.get_audio_duration_before_time(
-                            self._provider_origin_ms + covered
+                            origin + covered
                         ),
                     )
         if not text.strip():
@@ -1222,6 +1236,13 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                         metadata=copy.deepcopy(metadata),
                     )
                 )
+                if final and late is None:
+                    # This final took the turn's id. A commit still owed an
+                    # answer reports it under the id that comes next, the
+                    # one the rest of its audio's interims carry.
+                    for context in self._commit_contexts:
+                        if context.get("result_id") == turn[0]:
+                            context["result_id"] = self.uuid
             finally:
                 self.metadata, self.session_id = previous
                 if late is not None:

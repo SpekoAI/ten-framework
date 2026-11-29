@@ -148,8 +148,10 @@ refused) reports one non-fatal `session_gap`, under the session it carried,
 for the audio no final's `covered_ms` reached. Audio a final covered is never
 reported as a gap or replayed, even when the final arrived before its write
 returned. No gap follows a fatal error. An untimed final with `covered_ms`,
-including the late answer to a timed-out commit, ends where that audio ends,
-and the next final starts there. A commit's answer leaves the rest of the
+including the late answer to a timed-out commit (an empty one too), ends where
+that audio ends, and the next final starts there. A late answer that follows a
+final the provider sent on its own takes the id of the interims after that
+final. A commit's answer leaves the rest of the
 audio to the next final, even an empty answer with `covered_ms` 0. A commit
 the stream ended without answering is not an acknowledgement and reports no
 TTLW. On a continuing stream, audio

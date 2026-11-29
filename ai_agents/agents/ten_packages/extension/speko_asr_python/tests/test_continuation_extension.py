@@ -1966,3 +1966,111 @@ async def test_a_commit_failed_before_its_write_returned_is_no_acknowledgement()
     client._audio_since_commit = True
     with pytest.raises(SpekoCommitTimeout):
         await client.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_409_on_the_last_continuation_attempt_spends_no_extra_budget(
+    monkeypatch,
+):
+    from websockets.exceptions import InvalidStatus
+
+    from speko_asr_python.client import SpekoASRClient
+
+    original = SpekoASRClient._open_socket
+    opened = []
+
+    async def open_socket(self, key):
+        opened.append(key)
+        if len(opened) == 1:
+            return await original(self, key)
+        if len(opened) == 4:
+            response = MagicMock(status_code=409, reason_phrase="Conflict")
+            response.body = json.dumps(
+                {
+                    "error": {
+                        "code": "request_already_started",
+                        "retryable": False,
+                    }
+                }
+            ).encode()
+            raise InvalidStatus(response)
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(SpekoASRClient, "_open_socket", open_socket)
+    fake = FakeRelay(drop=drop_at_15)
+    async with relay(fake) as origin:
+        ext, events = extension(origin, max_reconnect_attempts=3)
+        ext.RECONNECT_DELAYS = (0.01,)
+        await ext.start_connection()
+        for value in range(1, 16):
+            await ext.send_audio(frame(block(value)), "s")
+            await asyncio.sleep(0.005)
+        await wait_until(lambda: ext._permanent_error is not None, 20.0)
+        await ext.stop_connection()
+    assert ext._permanent_error.code == "retry_exhausted"
+    assert len(opened) == 4, len(opened)
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_after_a_standalone_final_keeps_its_interims_id():
+    from speko_asr_python.client import LATE_COMMIT_CONTEXT, SpekoCommitTimeout
+
+    ext, events = extension("https://router.speko.dev")
+    contexts = []
+
+    async def commit(context):
+        contexts.append(context)
+        # The provider finalizes on its own during the finalize, then starts
+        # the next words; the commit's answer comes after the timeout.
+        await ext._on_router_event({"type": "transcript.final", "text": "a"})
+        await ext._on_router_event({"type": "transcript.delta", "text": "b"})
+        raise SpekoCommitTimeout("request_timeout", "late", retryable=True)
+
+    ext.client = MagicMock(
+        is_ready=True,
+        continuing=False,
+        send_audio=AsyncMock(),
+        commit=AsyncMock(side_effect=commit),
+        close=AsyncMock(),
+    )
+    assert await ext.send_audio(frame(block(1)), "s")
+    await ext.finalize("s")
+    await ext._on_router_event(
+        {
+            "type": "transcript.final",
+            "text": "b",
+            LATE_COMMIT_CONTEXT: contexts[0],
+        }
+    )
+    results = {
+        (r["text"], r["final"]): r["id"] for r in payloads(events, "asr_result")
+    }
+    assert results[("b", True)] == results[("b", False)]
+    assert results[("b", True)] != results[("a", True)]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_late_answer_with_covered_ms_moves_the_cursor():
+    from speko_asr_python.client import LATE_COMMIT_CONTEXT
+
+    ext, events = covered_extension()
+    assert await ext.send_audio(frame(block(1)), "s")
+    context = ext._result_context()
+    for value in (2, 3):
+        assert await ext.send_audio(frame(block(value)), "s")
+    await ext._on_router_event(
+        {
+            "type": "transcript.final",
+            "text": "",
+            "covered_ms": 200,
+            LATE_COMMIT_CONTEXT: {**context, "start_ms": 100},
+        }
+    )
+    await ext._on_router_event(
+        {"type": "transcript.final", "text": "b", "covered_ms": 300}
+    )
+    assert [
+        (r["start_ms"], r["duration_ms"])
+        for r in payloads(events, "asr_result")
+        if r["final"]
+    ] == [(200, 100)]

@@ -16,6 +16,7 @@ from .continuation import (
     DialRefused,
     DialUnknown,
     Limits,
+    _NEVER_RETRY,
 )
 from .continuation_compat import ClientWebSocketResponse, GatewayError
 
@@ -131,6 +132,21 @@ def _upgrade_error(error: InvalidStatus) -> SpekoRouterError:
         code,
         f"Speko Router WebSocket upgrade failed ({status})",
         retryable=status >= 500 or status == 429,
+    )
+
+
+# Refusals the continuing session answers by dialing again (continuation.py),
+# so they never end the recovery as a refusal.
+_SESSION_RETRIES = frozenset(
+    {"request_in_progress", "request_already_started", "concurrency_exhausted"}
+)
+
+
+def _gives_up(code: str, retryable: bool) -> bool:
+    """The continuing session ends its recovery on this refusal: the Router
+    answered, so the fresh session that follows keeps its own attempts."""
+    return code not in _SESSION_RETRIES and (
+        not retryable or code in _NEVER_RETRY
     )
 
 
@@ -498,11 +514,11 @@ class SpekoASRClient:
         connection: ClientConnection | None = None
         if self._closing:
             await self._stop_redial()
+        # Says how the latest dial ended: a refusal earlier in this recovery
+        # is no answer now (not even when the budget check below ends it).
+        self._refused = False
         if self.before_redial is not None:
             await self.before_redial()
-        # Says how the latest dial ended: a refusal earlier in this recovery
-        # (request_already_started, say, which retries) is no answer now.
-        self._refused = False
         if self._closing:
             # Stop began during the backoff: no new socket.
             await self._stop_redial()
@@ -530,9 +546,9 @@ class SpekoASRClient:
                 error = event.get("error")
                 error = error if isinstance(error, dict) else {}
                 retryable = error.get("retryable") is True
-                if not retryable:
-                    self._refused = True
-                raise DialRefused(str(error.get("code") or ""), retryable)
+                code = str(error.get("code") or "")
+                self._refused = _gives_up(code, retryable)
+                raise DialRefused(code, retryable)
             if (
                 event.get("type") != "session.ready"
                 or not isinstance(event.get("request_id"), str)
@@ -559,9 +575,8 @@ class SpekoASRClient:
                     # A 5xx without a Router envelope proves nothing about
                     # the request behind it.
                     raise DialUnknown() from None
-                if not refusal.retryable:
-                    # Refused outright (a 404, say): an answer, not an outage.
-                    self._refused = True
+                # Refused outright (a 404, say): an answer, not an outage.
+                self._refused = _gives_up(refusal.code, refusal.retryable)
                 raise DialRefused(refusal.code, refusal.retryable) from None
             if isinstance(
                 error,
