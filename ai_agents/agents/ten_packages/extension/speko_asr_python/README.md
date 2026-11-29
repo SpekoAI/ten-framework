@@ -131,7 +131,12 @@ for a route error: the fresh session's handshake decides. Account refusals
 (`authentication_failed`, `insufficient_credit`) stay fatal. A stop during
 recovery opens no new socket. A continued session that stops echoing commit
 ids ends the continuation with a non-fatal error and a fresh session. Router-supplied
-codes, ids and route names are logged only when they look like identifiers.
+codes and ids are logged only when they look like identifiers. Route values
+(provider, model, region, attempt id) are logged and reported only in the
+shape of names like `deepgram` or `nova-3`; anything else, such as a
+token-shaped string, becomes `redacted`. An account refusal mid-stream is
+fatal even when audio frames meet the closing session first, and a stop
+prevents any further redial before it waits for in-flight sends.
 The clock-restart check below applies to plain sessions only, since a
 continuing session keeps one timeline across commits and replays. The log is bounded by time, and input that runs more than 45
 seconds ahead of delivery ends the session the same way. Routers that do not

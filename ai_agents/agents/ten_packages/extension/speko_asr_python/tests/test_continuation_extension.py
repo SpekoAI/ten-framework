@@ -415,4 +415,151 @@ async def test_a_raw_route_never_reaches_error_events_or_logs():
     assert payloads(events, "error")
     assert "SECRET-MARK" not in json.dumps(events)
     assert not any("SECRET-MARK" in line for line in logged)
-    assert ext._route == {"provider": "invalid", "model": "m"}
+    assert ext._route == {"provider": "redacted", "model": "m"}
+
+
+@pytest.mark.asyncio
+async def test_stop_wins_over_an_in_flight_send_and_starts_no_dial():
+    fake = FakeRelay(
+        drop=lambda conn, event, info: conn == 0
+        and event == "bytes"
+        and info == 5 * BLOCK
+    )
+    async with relay(fake) as origin:
+        ext, _ = extension(origin)
+        ext.RECONNECT_DELAYS = (0.2,)
+        await ext.start_connection()
+        # The fifth block drops the socket: the session backs off 0.2 s
+        # before it redials.
+        for value in range(1, 6):
+            assert await ext.send_audio(frame(block(value)), "s")
+        # A send in flight holds the I/O lock while stop begins.
+        await ext._io_lock.acquire()
+        stopping = asyncio.create_task(ext.on_stop(ext.ten_env))
+        await asyncio.sleep(1.0)
+        ext._io_lock.release()
+        await asyncio.wait_for(stopping, 5)
+    assert len(fake.dials) == 1
+
+
+@pytest.mark.asyncio
+async def test_authentication_failed_in_an_active_session_is_fatal_and_final(
+    monkeypatch,
+):
+    from speko_asr_python import continuation_compat
+
+    slow_close = continuation_compat.ClientWebSocketResponse.close
+
+    async def close(self):
+        # The session closes its socket before the reader reports the
+        # failure: frames sent meanwhile meet a closed session.
+        await asyncio.sleep(0.2)
+        await slow_close(self)
+
+    monkeypatch.setattr(
+        continuation_compat.ClientWebSocketResponse, "close", close
+    )
+    fake = FakeRelay()
+    original = fake.handle
+
+    async def handle(request):
+        if fake.connections:
+            return await original(request)
+        ws = test_continuation.web.WebSocketResponse()
+        await ws.prepare(request)
+        message = await ws.receive()
+        fake.dials.append(
+            test_continuation.Dial(
+                request.headers["Idempotency-Key"], message.data, 0
+            )
+        )
+        fake.connections += 1
+        await ws.send_json(
+            {
+                "type": "session.ready",
+                "request_id": "req_0",
+                "commit_ids": True,
+                "continuation": True,
+                "route": {"provider": "fixture", "model": "fixture-model"},
+            }
+        )
+        await ws.receive()
+        await ws.send_json(
+            {
+                "type": "error",
+                "error": {"code": "authentication_failed", "retryable": False},
+            }
+        )
+        await ws.close()
+        return ws
+
+    fake.handle = handle
+    async with relay(fake) as origin:
+        ext, events = extension(origin)
+        ext.RECONNECT_DELAYS = (0.05,)
+        await ext.start_connection()
+        # Frames keep coming while the failure lands.
+        for value in VALUES[:30]:
+            await ext.send_audio(frame(block(value)), "s")
+            await asyncio.sleep(0.002)
+        await asyncio.sleep(0.5)
+        await ext.stop_connection()
+    assert ext._permanent_error is not None
+    assert ext._permanent_error.code == "authentication_failed"
+    assert [
+        (error["code"], error["vendor_info"]["code"])
+        for error in payloads(events, "error")
+    ] == [(int(ModuleErrorCode.FATAL_ERROR.value), "authentication_failed")]
+    assert len(fake.dials) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_send_on_a_plain_session_adds_nothing_to_the_timeline():
+    ext, _ = extension("https://router.speko.dev")
+    ext.client = MagicMock(
+        is_ready=True,
+        continuing=False,
+        send_audio=AsyncMock(side_effect=OSError("closed")),
+        close=AsyncMock(),
+    )
+    assert not await ext.send_audio(frame(block(1)), "s")
+    assert ext.audio_timeline.get_total_user_audio_duration() == 0
+    assert ext._sent_audio_bytes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "token",
+    [
+        "sk_" + "live_" + "Fixture" * 4  # built here: no key-shaped literal,
+        "ghp_16c7e42f292c6912e7710c838347ae178b4a",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+    ],
+)
+async def test_a_token_shaped_route_value_is_never_logged(token):
+    ext, events = extension("https://router.speko.dev")
+    ext.client = MagicMock(is_ready=True)
+    await ext._on_router_event(
+        {
+            "type": "session.continued",
+            "request_id": "req_1",
+            "route": {"provider": "deepgram", "model": token},
+            "replayed_ms": 0,
+        }
+    )
+    await ext._on_router_event(
+        {"type": "session.gap", "from_ms": 0, "to_ms": 100}
+    )
+    logged = [
+        str(call.args[0])
+        for method in (
+            ext.ten_env.log_info,
+            ext.ten_env.log_warn,
+            ext.ten_env.log_error,
+        )
+        for call in method.call_args_list
+    ]
+    assert token not in json.dumps(events)
+    assert not any(token in line for line in logged)
+    assert ext._route["provider"] == "deepgram"
+    assert ext._route["model"] == "redacted"

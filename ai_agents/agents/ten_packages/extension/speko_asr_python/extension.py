@@ -53,17 +53,31 @@ def _safe_field(value: Any) -> str:
     return text if _SAFE_FIELD.fullmatch(text) else "invalid"
 
 
+# Route fields reported, and the shape their values must have: lowercase
+# words of up to 12 letters or digits joined by - _ . or /, such as deepgram,
+# nova-3, gpt-4o-transcribe or us-east-1. Keys, mixed case and long runs, the
+# shapes of API keys and tokens, are replaced by ROUTE_PLACEHOLDER.
+_ROUTE_KEYS = ("provider", "model", "region", "attempt_id")
+_ROUTE_VALUE = re.compile(r"[a-z0-9]{1,12}(?:[-_./][a-z0-9]{1,12}){0,5}")
+ROUTE_PLACEHOLDER = "redacted"
+
+
 def _safe_route(route: Any) -> dict[str, str]:
-    """The Router's route with only identifier-like keys and values: it is
+    """The Router's route reduced to known fields of known shapes: it is
     logged and reported in vendor metadata on every error."""
     if not isinstance(route, dict):
         return {}
     safe = {}
-    for key, value in route.items():
-        if isinstance(key, str) and _SAFE_FIELD.fullmatch(key):
-            text = _safe_field(value)
-            if text:
-                safe[key] = text
+    for key in _ROUTE_KEYS:
+        value = route.get(key)
+        if value is None or value == "":
+            continue
+        text = str(value)
+        safe[key] = (
+            text
+            if isinstance(value, str) and _ROUTE_VALUE.fullmatch(text)
+            else ROUTE_PLACEHOLDER
+        )
     return safe
 
 
@@ -249,6 +263,8 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         self._connection_epoch += 1
         client, self.client = self.client, None
         if client is not None:
+            # Before any wait for its locks: a retired client never redials.
+            client.stop_redials()
             self._retired_clients.append(client)
 
     async def _close_retired_clients(self, *, drain: bool = False) -> None:
@@ -534,14 +550,17 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 # session's clock starts after it, as the caller's does.
                 # Compute each increment from cumulative bytes, not separately
                 # rounded frame durations (notably for 44.1 kHz input).
-                before_ms = self._audio_duration_ms(self._sent_audio_bytes)
-                self._sent_audio_bytes += len(audio)
-                self._total_audio_bytes += len(audio)
-                self.audio_timeline.add_user_audio(
-                    self._audio_duration_ms(self._sent_audio_bytes) - before_ms
-                )
+                if client.continuing is True:
+                    # The session's log holds the audio once accepted, and a
+                    # final for it can be handled while the send is awaited.
+                    self._count_sent_audio(audio)
+                    await client.send_audio(audio)
+                    return epoch == self._connection_epoch
                 await client.send_audio(audio)
-                return epoch == self._connection_epoch
+                if epoch != self._connection_epoch:
+                    return False
+                self._count_sent_audio(audio)
+                return True
         except Exception as caught:
             error = self._router_error(caught)
         finally:
@@ -549,6 +568,16 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         if error is not None:
             await self._reset_connection(error, epoch)
         return False
+
+    def _count_sent_audio(self, audio: bytes) -> None:
+        # Compute each increment from cumulative bytes, not separately
+        # rounded frame durations (notably for 44.1 kHz input).
+        before_ms = self._audio_duration_ms(self._sent_audio_bytes)
+        self._sent_audio_bytes += len(audio)
+        self._total_audio_bytes += len(audio)
+        self.audio_timeline.add_user_audio(
+            self._audio_duration_ms(self._sent_audio_bytes) - before_ms
+        )
 
     @override
     async def on_data(self, ten_env: AsyncTenEnv, data: Data) -> None:
