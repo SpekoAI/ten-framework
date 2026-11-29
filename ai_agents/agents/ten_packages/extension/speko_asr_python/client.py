@@ -15,6 +15,7 @@ from .continuation import (
     DialCancelled,
     DialRefused,
     DialUnknown,
+    Limits,
 )
 from .continuation_compat import ClientWebSocketResponse, GatewayError
 
@@ -75,6 +76,12 @@ NEVER_RETRY_CODES = frozenset(
     }
 )
 
+# Refusals of the account itself: a fresh session would be refused the same
+# way, so they end the stream even when a continuation met them.
+ACCOUNT_REFUSAL_CODES = frozenset(
+    {"authentication_failed", "insufficient_credit"}
+)
+
 # Commit answers that arrived before commit() learned their id, kept so that
 # commit() still sees them. More than this many means nobody is asking.
 MAX_EARLY_ANSWERS = 64
@@ -130,9 +137,14 @@ def _session_error(error: GatewayError) -> SpekoRouterError:
     code = error.code or "relay_error"
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", code):
         code = "relay_error"
-    if code == "retry_exhausted":
-        # The owner's own reconnect ceiling, raised from before_redial.
-        return SpekoRouterError(code, str(error), retryable=False)
+    if code == "retry_exhausted" or code in ACCOUNT_REFUSAL_CODES:
+        # The owner's own reconnect ceiling, raised from before_redial, or
+        # the account refused: no new session can help.
+        return SpekoRouterError(
+            code,
+            f"Speko ASR stream could not be continued ({code})",
+            retryable=False,
+        )
     # Not str(error): the session's message can quote a Router error code.
     return SpekoContinuationError(
         code,
@@ -246,7 +258,13 @@ class SpekoASRClient:
             self._correlated = event.get("commit_ids") is True
             self._audio_since_commit = False
             self._session = None
-            if self.continuation and event.get("continuation") is True:
+            if (
+                self.continuation
+                and event.get("continuation") is True
+                # Without commit ids a replayed, already answered commit would
+                # answer a later finalize: continue only with them.
+                and event.get("commit_ids") is True
+            ):
                 self._session = self._continuing_session(event)
             self._ready = True
             await self.on_event(event)
@@ -290,7 +308,21 @@ class SpekoASRClient:
             },
             sample_rate=self.sample_rate,
             channels=self.channels,
+            # The owner's before_redial paces redials; the session's own
+            # retry delay would add to its backoff.
+            limits=(
+                Limits(retry_delay=0.0)
+                if self.before_redial is not None
+                else None
+            ),
         )
+
+    async def _stop_redial(self) -> None:
+        """A redial while this client closes: end the session instead."""
+        session = self._session
+        if session is not None:
+            await session.aclose()
+        raise DialCancelled()
 
     async def _dial(
         self, configure: str, key: str, cancelled: Callable[[], bool]
@@ -300,13 +332,18 @@ class SpekoASRClient:
         have started the request, DialCancelled when the stream was closed
         before the configure went out."""
         connection: ClientConnection | None = None
+        if self._closing:
+            await self._stop_redial()
         if self.before_redial is not None:
             await self.before_redial()
+        if self._closing:
+            # Stop began during the backoff: no new socket.
+            await self._stop_redial()
 
         async def establish() -> tuple[ClientWebSocketResponse, dict]:
             nonlocal connection
             connection = await self._open_socket(key)
-            if cancelled():
+            if cancelled() or self._closing:
                 # No configure went out, so no session started.
                 raise DialCancelled()
             await connection.send(configure)
@@ -483,7 +520,10 @@ class SpekoASRClient:
 
     async def close(self, *, drain: bool = True) -> None:
         self._closing = True
-        if self._session is not None:
+        if self._session is not None and self._session.recovering:
+            # No session to drain: close now rather than let it redial.
+            drain = False
+        elif self._session is not None:
             try:
                 # Once a replay has caught up, so the last audio is answered.
                 await self._session.finish()
@@ -572,6 +612,15 @@ class SpekoASRClient:
                         self.route = dict(data.get("route") or {})
                         # pylint: disable-next=protected-access
                         self._correlated = session._commit_ids
+                        if not self._correlated:
+                            # Later commits would go without ids, and their
+                            # replays could answer later finalizes.
+                            raise SpekoContinuationError(
+                                "commit_ids_not_echoed",
+                                "Speko ASR continued session does not echo "
+                                "commit ids",
+                                retryable=True,
+                            )
                     await self._dispatch({"type": kind, **data})
         except GatewayError as caught:
             error = _session_error(caught)

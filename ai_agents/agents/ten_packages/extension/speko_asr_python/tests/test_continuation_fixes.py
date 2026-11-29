@@ -7,7 +7,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from speko_asr_python.client import SpekoASRClient
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from websockets.frames import Close
+
+from speko_asr_python.client import SpekoASRClient, SpekoContinuationError
+from speko_asr_python.continuation_compat import CanonicalEvent
+from test_continuation import BLOCK, FakeRelay, block, relay
 from speko_asr_python.continuation_compat import (
     ClientWebSocketResponse,
     relay_error,
@@ -148,3 +153,141 @@ async def test_a_commit_without_ids_takes_the_final_that_arrives_while_writing()
     await asyncio.wait_for(client.commit(), 1)
     assert order == ["final handled"]
     assert not client._pending_commits
+
+
+class ClosingConnection:
+    """A peer that ends the socket while a write is under way."""
+
+    def __init__(self, send_error):
+        self.send_error = send_error
+        self.transport = MagicMock()
+
+    async def send(self, _data):
+        raise self.send_error
+
+    def __aiter__(self):
+        return self._frames()
+
+    async def _frames(self):
+        if isinstance(self.send_error, ConnectionClosedOK):
+            return
+        raise self.send_error
+        yield  # pragma: no cover
+
+    async def close(self):
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "send_error, clean",
+    [
+        (ConnectionClosedOK(Close(1000, ""), Close(1000, ""), True), True),
+        (ConnectionClosedError(None, None), False),
+    ],
+)
+async def test_a_clean_close_met_by_a_write_stays_clean(send_error, clean):
+    adapter = ClientWebSocketResponse(ClosingConnection(send_error))
+    with pytest.raises(ConnectionResetError):
+        await adapter.send_bytes(b"\x00\x00")
+    async for _ in adapter:
+        pass
+    assert adapter.clean_close is clean
+
+
+class ContinuedWithoutIds:
+    _commit_ids = False
+    _drainer = None
+    recovering = False
+
+    async def events(self):
+        yield CanonicalEvent(
+            type="session.continued",
+            data={"request_id": "req_1", "route": {}, "replayed_ms": 0},
+        )
+
+    async def aclose(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_continued_session_without_commit_ids_ends_the_continuation():
+    disconnects = []
+
+    async def on_disconnect(error):
+        disconnects.append(error)
+
+    client = SpekoASRClient(
+        api_key="key",
+        base_url="https://router.speko.dev",
+        configure={},
+        ready_timeout_sec=1,
+        finalize_timeout_sec=1,
+        on_event=AsyncMock(),
+        on_disconnect=on_disconnect,
+        continuation=True,
+    )
+    session = ContinuedWithoutIds()
+    client._session = session
+    await client._listen_continuing(session)
+    (error,) = disconnects
+    assert isinstance(error, SpekoContinuationError)
+    assert error.code == "commit_ids_not_echoed"
+
+
+@pytest.mark.asyncio
+async def test_no_continuation_without_commit_ids():
+    fake = FakeRelay(commit_ids=False)
+    async with relay(fake) as origin:
+        client = SpekoASRClient(
+            api_key="key",
+            base_url=origin,
+            configure={"type": "session.configure"},
+            ready_timeout_sec=2,
+            finalize_timeout_sec=2,
+            on_event=AsyncMock(),
+            on_disconnect=AsyncMock(),
+            continuation=True,
+        )
+        await client.connect()
+        try:
+            # Replayed id-less commits could answer later finalizes.
+            assert client.continuing is False
+        finally:
+            await client.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_during_the_backoff_opens_no_new_socket():
+    backing_off = asyncio.Event()
+
+    async def before_redial():
+        backing_off.set()
+        await asyncio.sleep(0.3)
+
+    fake = FakeRelay(
+        drop=lambda conn, event, info: conn == 0
+        and event == "bytes"
+        and info == 5 * BLOCK
+    )
+    async with relay(fake) as origin:
+        client = SpekoASRClient(
+            api_key="key",
+            base_url=origin,
+            configure={"type": "session.configure"},
+            ready_timeout_sec=2,
+            finalize_timeout_sec=2,
+            on_event=AsyncMock(),
+            on_disconnect=AsyncMock(),
+            continuation=True,
+            before_redial=before_redial,
+        )
+        await client.connect()
+        assert client.continuing
+        for value in range(1, 8):
+            await client.send_audio(block(value))
+            await asyncio.sleep(0.005)
+        await asyncio.wait_for(backing_off.wait(), 5)
+        await client.close()
+        await asyncio.sleep(0.6)
+    assert len(fake.dials) == 1

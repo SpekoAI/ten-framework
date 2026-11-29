@@ -67,7 +67,9 @@ class ClientWebSocketResponse:
         try:
             await self._connection.send(data)
         except ConnectionClosed as error:
-            self._send_failed = True
+            # A peer's completed close met by this write is still clean.
+            if not isinstance(error, ConnectionClosedOK):
+                self._send_failed = True
             raise ConnectionResetError("Speko ASR socket closed") from error
 
     async def send_json(self, value: Any) -> None:
@@ -76,7 +78,9 @@ class ClientWebSocketResponse:
                 json.dumps(value, separators=(",", ":"))
             )
         except ConnectionClosed as error:
-            self._send_failed = True
+            # A peer's completed close met by this write is still clean.
+            if not isinstance(error, ConnectionClosedOK):
+                self._send_failed = True
             raise ConnectionResetError("Speko ASR socket closed") from error
 
     async def close(self) -> None:
