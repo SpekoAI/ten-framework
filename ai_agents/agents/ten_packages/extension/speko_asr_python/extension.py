@@ -1240,13 +1240,21 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                     # This final took the turn's id. A commit still owed an
                     # answer reports it under the id that comes next, the
                     # one the rest of its audio's interims carry.
+                    # Its audio starts after this final's.
                     for context in self._commit_contexts:
                         if context.get("result_id") == turn[0]:
                             context["result_id"] = self.uuid
+                            context["start_ms"] = max(
+                                context.get("start_ms", 0), end_ms
+                            )
             finally:
                 self.metadata, self.session_id = previous
                 if late is not None:
                     self.uuid, self.last_finalize_time = turn
+                    if final and self.uuid == late.get("result_id"):
+                        # The late final ended the turn whose id is current:
+                        # the next turn takes a new one.
+                        self.uuid = self._get_uuid()
         if final and (late is None or self._covers(event)):
             # A late final that says where its audio ends closes that audio
             # for the current turn too.

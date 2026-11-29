@@ -2074,3 +2074,104 @@ async def test_an_empty_late_answer_with_covered_ms_moves_the_cursor():
         for r in payloads(events, "asr_result")
         if r["final"]
     ] == [(200, 100)]
+
+
+async def standalone_then_late(ext, events):
+    """A finalize during which the provider finalizes the first 100 ms on
+    its own; the commit's answer, untimed, comes after the timeout."""
+    from speko_asr_python.client import LATE_COMMIT_CONTEXT, SpekoCommitTimeout
+
+    contexts = []
+
+    async def commit(context):
+        contexts.append(context)
+        await ext._on_router_event(
+            {"type": "transcript.final", "text": "a", "covered_ms": 100}
+        )
+        await ext._on_router_event({"type": "transcript.delta", "text": "b"})
+        raise SpekoCommitTimeout("request_timeout", "late", retryable=True)
+
+    ext.client.commit.side_effect = commit
+    assert await ext.send_audio(frame(block(1)), "s")
+    assert await ext.send_audio(frame(block(2)), "s")
+    await ext.finalize("s")
+    await ext._on_router_event(
+        {
+            "type": "transcript.final",
+            "text": "b",
+            LATE_COMMIT_CONTEXT: contexts[0],
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_turn_after_a_late_answer_takes_a_new_id():
+    ext, events = covered_extension()
+    await standalone_then_late(ext, events)
+    await ext._on_router_event({"type": "transcript.delta", "text": "c"})
+    ids = {
+        (r["text"], r["final"]): r["id"] for r in payloads(events, "asr_result")
+    }
+    assert ids[("b", True)] == ids[("b", False)]
+    assert ids[("c", False)] not in {ids[("a", True)], ids[("b", True)]}
+
+
+@pytest.mark.asyncio
+async def test_a_late_untimed_answer_starts_after_the_standalone_final():
+    ext, events = covered_extension()
+    await standalone_then_late(ext, events)
+    finals = {
+        r["text"]: (r["start_ms"], r["duration_ms"])
+        for r in payloads(events, "asr_result")
+        if r["final"]
+    }
+    assert finals == {"a": (0, 100), "b": (100, 100)}
+
+
+def bare_client():
+    from speko_asr_python.client import SpekoASRClient
+
+    return SpekoASRClient(
+        api_key="test-secret-key-long",
+        base_url="https://router.speko.dev",
+        configure={},
+        ready_timeout_sec=1.0,
+        finalize_timeout_sec=1.0,
+        on_event=AsyncMock(),
+        on_disconnect=AsyncMock(),
+    )
+
+
+def fake_session(trim_ms, appended_ms):
+    # 16 kHz mono PCM16: 32 bytes a millisecond.
+    return MagicMock(
+        _trim=trim_ms * 32,
+        _appended=appended_ms * 32,
+        _delivered=100 * 32,
+        _drainer=None,
+        _ms=lambda position: position // 32,
+        _position=lambda ms: ms * 32,
+        aclose=AsyncMock(),
+    )
+
+
+def test_a_segment_end_alone_never_counts_audio_as_sent():
+    client = bare_client()
+    delivered = []
+    client.on_delivered = delivered.append
+    client._delivered_high = 100 * 32
+    # A segment ends at 120 ms; only covered_ms acknowledges audio.
+    client._session = fake_session(120, 200)
+    client._note_final({"segments": [{"start_ms": 0, "end_ms": 120}]})
+    client._deliver_finalized()
+    assert delivered == []
+
+
+@pytest.mark.asyncio
+async def test_the_first_covered_ms_decides_the_lost_span():
+    client = bare_client()
+    client._session = fake_session(180, 200)
+    client._note_final({"segments": [{"start_ms": 0, "end_ms": 180}]})
+    client._note_final({"covered_ms": 100})
+    await client._close_socket()
+    assert client.lost_span_ms() == (100, 200)

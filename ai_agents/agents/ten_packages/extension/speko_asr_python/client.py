@@ -337,9 +337,14 @@ class SpekoASRClient:
         covered = data.get("covered_ms")
         if type(covered) is int and covered >= 0:
             # Once a session sends covered_ms, it alone says how far the
-            # audio is finalized: a segment past it proves nothing.
+            # audio is finalized: a segment past it, earlier or later,
+            # proves nothing.
+            self._finalized_ms = (
+                max(self._finalized_ms, covered)
+                if self._covered_seen
+                else covered
+            )
             self._covered_seen = True
-            self._finalized_ms = max(self._finalized_ms, covered)
             return
         if self._covered_seen:
             return
@@ -374,12 +379,14 @@ class SpekoASRClient:
         self._deliver_finalized()
 
     def _deliver_finalized(self) -> None:
-        """Audio a final covered was received, whatever its write returned:
-        the Router acknowledged it."""
+        """Audio a final's covered_ms acknowledged was received, whatever its
+        write returned. A segment's end acknowledges nothing."""
         session = self._session
-        if session is not None:
-            # pylint: disable-next=protected-access
-            self._deliver_to(min(session._trim, session._appended))
+        if session is not None and self._covered_seen:
+            # pylint: disable=protected-access
+            self._deliver_to(
+                min(session._position(self._finalized_ms), session._appended)
+            )
 
     def _deliver_to(self, position: int) -> None:
         if position > self._delivered_high:
@@ -919,7 +926,11 @@ class SpekoASRClient:
             # pylint: disable=protected-access
             if not self._closed_cleanly:
                 self._lost_at_close = (
-                    max(session._ms(session._trim), self._finalized_ms),
+                    (
+                        self._finalized_ms
+                        if self._covered_seen
+                        else max(session._ms(session._trim), self._finalized_ms)
+                    ),
                     session._ms(session._appended),
                 )
             # pylint: enable=protected-access
