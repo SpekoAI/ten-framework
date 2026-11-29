@@ -134,6 +134,14 @@ def _upgrade_error(error: InvalidStatus) -> SpekoRouterError:
     )
 
 
+def _unanswered() -> "SpekoCommitTimeout":
+    return SpekoCommitTimeout(
+        "commit_unanswered",
+        "Speko ASR stream ended before answering the commit",
+        retryable=True,
+    )
+
+
 def _session_error(error: GatewayError) -> SpekoRouterError:
     """A continuing session's failure: it could not continue the stream (its
     outage budget ran out or the Router refused), or it refused input."""
@@ -225,8 +233,9 @@ class SpekoASRClient:
         # The furthest stream position any socket of the session received.
         self._delivered_high = 0
         self._undelivered_at_close = 0
-        # The write on the wire: (stream position it ends at, new bytes).
-        self._in_flight: tuple[int, int] | None = None
+        # Where the write on the wire ends on the stream, when it is past
+        # what any socket got.
+        self._in_flight: int | None = None
         # Where the continuing session's finals have closed the stream
         # (covered_ms, or a timed final's end), and whether the Router ended
         # it with session.closed (all audio answered).
@@ -240,7 +249,7 @@ class SpekoASRClient:
         self._lost_at_close = (0, 0)
         # A continuation dial was refused outright (not an outage).
         self._refused = False
-        self._early_answers: dict[str, None] = {}
+        self._early_answers: dict[str, bool] = {}
 
     def stop_redials(self) -> None:
         """Called when the owner stops or replaces this client, before it
@@ -298,7 +307,9 @@ class SpekoASRClient:
     def in_flight_bytes(self) -> int:
         """New audio of the write on the wire now: a result can arrive for it
         before the write returns, but it is not delivered yet."""
-        return self._in_flight[1] if self._in_flight is not None else 0
+        if self._in_flight is None:
+            return 0
+        return max(0, self._in_flight - self._delivered_high)
 
     def lost_span_ms(self) -> tuple[int, int]:
         """Once closed: (from, to) on the stream timeline, the audio no final
@@ -323,31 +334,43 @@ class SpekoASRClient:
 
     def _sent(self, size: int) -> None:
         """A write of size bytes started on a socket of the continuing
-        session. Only its new bytes (past what any socket got) are noted."""
+        session: note where it ends, if past what any socket got."""
         session = self._session
         self._in_flight = None
         if session is None:
             return
         # pylint: disable-next=protected-access
-        start = session._delivered
-        end = start + size
+        end = session._delivered + size
         if end > self._delivered_high:
-            self._in_flight = (end, end - max(start, self._delivered_high))
+            self._in_flight = end
 
     def _written(self, _size: int) -> None:
-        """The write completed: its new bytes are delivered and count."""
-        in_flight, self._in_flight = self._in_flight, None
-        if in_flight is None:
-            return
-        end, new = in_flight
-        self._delivered_high = max(self._delivered_high, end)
-        if self.on_delivered is not None:
-            self.on_delivered(new)
+        """The write completed: its audio is delivered and counts."""
+        end, self._in_flight = self._in_flight, None
+        if end is not None:
+            self._deliver_to(end)
 
     def _unsent(self, _size: int) -> None:
-        """The write failed: nothing counts. Its audio stays in the replay
-        log and counts when a socket does get it."""
+        """The write failed. Audio of it a final already covered was
+        received all the same; the rest stays in the replay log and counts
+        when a socket does get it."""
         self._in_flight = None
+        self._deliver_finalized()
+
+    def _deliver_finalized(self) -> None:
+        """Audio a final covered was received, whatever its write returned:
+        the Router acknowledged it."""
+        session = self._session
+        if session is not None:
+            # pylint: disable-next=protected-access
+            self._deliver_to(min(session._trim, session._appended))
+
+    def _deliver_to(self, position: int) -> None:
+        if position > self._delivered_high:
+            new = position - self._delivered_high
+            self._delivered_high = position
+            if self.on_delivered is not None:
+                self.on_delivered(new)
 
     def _adapter(self, connection: ClientConnection) -> ClientWebSocketResponse:
         adapter = ClientWebSocketResponse(connection)
@@ -477,6 +500,9 @@ class SpekoASRClient:
             await self._stop_redial()
         if self.before_redial is not None:
             await self.before_redial()
+        # Says how the latest dial ended: a refusal earlier in this recovery
+        # (request_already_started, say, which retries) is no answer now.
+        self._refused = False
         if self._closing:
             # Stop began during the backoff: no new socket.
             await self._stop_redial()
@@ -660,8 +686,10 @@ class SpekoASRClient:
         if commit_id in self._early_answers:
             # Its final was delivered, handler and all, while the commit
             # was being written.
-            del self._early_answers[commit_id]
-            pending.answered.set_result(None)
+            if self._early_answers.pop(commit_id):
+                pending.answered.set_exception(_unanswered())
+            else:
+                pending.answered.set_result(None)
         else:
             self._pending_commits[commit_id] = pending
         return pending
@@ -750,8 +778,9 @@ class SpekoASRClient:
                 else:
                     if kind == "transcript.final":
                         # Read as it arrives: a final can cover audio whose
-                        # write has not returned yet.
+                        # write has not returned yet (or never will).
                         self._note_final(data)
+                        self._deliver_finalized()
                     if kind == "session.reconnecting":
                         # Before the next session's replay resets it.
                         self._delivered_high = max(
@@ -819,20 +848,18 @@ class SpekoASRClient:
             # leave the answer for commit() to find, only once delivered.
             pending = self._pending_commits.pop(str(commit_id), None)
             if pending is None:
-                self._early_answers[str(commit_id)] = None
+                # Remembered with whether it failed: the commit() that finds
+                # it must not take a failure for an answer.
+                self._early_answers[str(commit_id)] = bool(
+                    event.get("commit_failed")
+                )
                 while len(self._early_answers) > MAX_EARLY_ANSWERS:
                     del self._early_answers[next(iter(self._early_answers))]
         if pending is not None and not pending.answered.done():
             if event.get("commit_failed") and not pending.abandoned:
                 # The stream ended without answering it: no final for the
                 # turn came, so it is no acknowledgement.
-                pending.answered.set_exception(
-                    SpekoCommitTimeout(
-                        "commit_unanswered",
-                        "Speko ASR stream ended before answering the commit",
-                        retryable=True,
-                    )
-                )
+                pending.answered.set_exception(_unanswered())
             else:
                 pending.answered.set_result(None)
 

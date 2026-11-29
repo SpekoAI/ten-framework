@@ -149,10 +149,12 @@ for the audio no final's `covered_ms` reached. Audio a final covered is never
 reported as a gap or replayed, even when the final arrived before its write
 returned. No gap follows a fatal error. An untimed final with `covered_ms`,
 including the late answer to a timed-out commit, ends where that audio ends,
-and a commit's answer leaves the rest of the audio to the next final. A commit
+and the next final starts there. A commit's answer leaves the rest of the
+audio to the next final, even an empty answer with `covered_ms` 0. A commit
 the stream ended without answering is not an acknowledgement and reports no
 TTLW. On a continuing stream, audio
-counts as sent (`actual_send`) once a socket's write of it has completed:
+counts as sent (`actual_send`) once a socket's write of it has completed, or
+once a final's `covered_ms` acknowledged it even if the write then failed:
 never while it waits in the replay log or is in flight, so the count never
 goes back, and a replay's re-sends count once. A final that arrives before its
 write returns is still mapped with that audio. A frame delivered while the

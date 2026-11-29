@@ -641,23 +641,31 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         # 0 (the default) retries until stopped; only a non-retryable error
         # latches. An operator may set a ceiling that latches retry_exhausted.
         limit = self.config.max_reconnect_attempts if self.config else 0
-        while not limit or self._reconnect_attempts < limit:
-            delay = self.RECONNECT_DELAYS[
-                min(self._reconnect_attempts, len(self.RECONNECT_DELAYS) - 1)
-            ]
+        while True:
+            while not limit or self._reconnect_attempts < limit:
+                delay = self.RECONNECT_DELAYS[
+                    min(
+                        self._reconnect_attempts, len(self.RECONNECT_DELAYS) - 1
+                    )
+                ]
+                async with self._swap_lock:
+                    await self._close_retired_clients()
+                if self._connection_disabled():
+                    return
+                if self.is_connected():
+                    return
+                await asyncio.sleep(delay)
+                self._reconnect_attempts += 1
+                await self._ensure_connection()
+                if self.is_connected():
+                    return
             async with self._swap_lock:
                 await self._close_retired_clients()
-            if self._connection_disabled():
-                return
-            if self.is_connected():
-                return
-            await asyncio.sleep(delay)
-            self._reconnect_attempts += 1
-            await self._ensure_connection()
-            if self.is_connected():
-                return
-        async with self._swap_lock:
-            await self._close_retired_clients()
+            if self._reconnect_attempts < limit and not self.is_connected():
+                # A new TEN session reset the budget during the cleanup: its
+                # attempts are its own.
+                continue
+            break
         if not self.stopped and self._permanent_error is None:
             self._permanent_error = SpekoRouterError(
                 "retry_exhausted", "Speko ASR reconnect attempts exhausted"
@@ -1094,9 +1102,9 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         text = str(event.get("text", ""))
         late = event.get(LATE_COMMIT_CONTEXT)
         covered = event.get("covered_ms")
-        if final and late is None and type(covered) is int and covered > 0:
+        if final and late is None and type(covered) is int and covered >= 0:
             self._covered_cursor = True
-            if not text.strip():
+            if covered > 0 and not text.strip():
                 # An empty final still says how far the audio is finalized.
                 with self._audio_in_flight():
                     self._final_cursor_ms = max(
@@ -1218,7 +1226,9 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 self.metadata, self.session_id = previous
                 if late is not None:
                     self.uuid, self.last_finalize_time = turn
-        if final and late is None:
+        if final and (late is None or self._covers(event)):
+            # A late final that says where its audio ends closes that audio
+            # for the current turn too.
             self._final_cursor_ms = max(self._final_cursor_ms, end_ms)
 
     async def _report_gap(self, event: dict[str, Any]) -> None:
@@ -1333,6 +1343,11 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 * self.input_audio_sample_width()
             )
         )
+
+    @staticmethod
+    def _covers(event: dict[str, Any]) -> bool:
+        covered = event.get("covered_ms")
+        return type(covered) is int and covered > 0
 
     def _map_start(self, provider_ms: int) -> int:
         """Where audio starting at provider_ms starts on the caller's
