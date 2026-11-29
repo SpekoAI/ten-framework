@@ -531,7 +531,8 @@ async def test_a_failed_send_on_a_plain_session_adds_nothing_to_the_timeline():
 @pytest.mark.parametrize(
     "token",
     [
-        "sk_" + "live_" + "Fixture" * 4  # built here: no key-shaped literal,
+        # Built here, so no key-shaped literal sits in the source.
+        "sk_" + "live_" + "Fixture" * 4,
         "ghp_16c7e42f292c6912e7710c838347ae178b4a",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
     ],
