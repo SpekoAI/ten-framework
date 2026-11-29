@@ -90,8 +90,8 @@ def _safe_route(route: Any) -> dict[str, str]:
     return safe
 
 
-# Session boundaries kept for attributing late results.
-MAX_SESSION_MARKS = 64
+# Ended TEN sessions remembered, so their late finalizes commit nothing.
+MAX_ENDED_SESSIONS = 64
 
 FATAL_ROUTER_CODES = frozenset(
     {
@@ -136,6 +136,12 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         # The TEN session of the last frame consumed: its change starts the
         # next session's result ids and reconnect budget.
         self._result_session: str | None = None
+        # TEN sessions whose frames were followed by another session's, most
+        # recent last.
+        self._ended_sessions: dict[str, None] = {}
+        # The current stream's finals carry covered_ms: they move the final
+        # cursor, a commit's answer does not move it to all audio sent.
+        self._covered_cursor = False
         # Epochs of streams finishing at a session change: their last finals
         # are still reported, under the session they belong to.
         self._draining_epochs: set[int] = set()
@@ -240,6 +246,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             await self._close_retired_clients()
             self._provider_origin_ms = self._vendor_audio_duration()
             self._stream_session = None
+            self._covered_cursor = False
             self._commit_boundary_ms = None
             self._final_cursor_ms = (
                 self.audio_timeline.get_total_user_audio_duration()
@@ -279,6 +286,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 sample_rate=self.config.sample_rate,
                 channels=self.config.channels,
             )
+            client.origin_ms = self._provider_origin_ms
             self.client = client
             try:
                 await client.connect()
@@ -309,6 +317,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
             while self._retired_clients:
                 client = self._retired_clients.pop(0)
                 try:
+                    before = self.audio_timeline.get_total_user_audio_duration()
                     await client.close(drain=drain)
                     undelivered = client.undelivered_bytes()
                     if isinstance(undelivered, int) and undelivered > 0:
@@ -316,6 +325,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                         # audio no provider got. Closed before any newer
                         # stream's audio is counted, so it lands in order.
                         self._record_dropped_audio(undelivered)
+                    await self._report_lost_audio(client, before)
                     if (
                         drain
                         and isinstance(client.usage, dict)
@@ -498,6 +508,12 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         previous, self._result_session = self._result_session, session
         if previous is None or previous == session:
             return
+        # A finalize for the session that just ended must not commit the
+        # next one's stream; a session that comes back is current again.
+        self._ended_sessions.pop(session, None)
+        self._ended_sessions[previous] = None
+        while len(self._ended_sessions) > MAX_ENDED_SESSIONS:
+            del self._ended_sessions[next(iter(self._ended_sessions))]
         client = self.client
         ended = False
         if (
@@ -508,9 +524,11 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         ):
             ended = await self._finish_stream(client)
         self._reconnect_attempts = 0
-        self.uuid = self._get_uuid()
         metadata = self._frame_metadata(frame)
         async with self._metadata_lock:
+            # Under the lock: a result being reported restores the id it
+            # found, which must not undo this one.
+            self.uuid = self._get_uuid()
             self.metadata = metadata
             self.session_id = session
         if ended:
@@ -518,7 +536,6 @@ class SpekoASRExtension(AsyncASRBaseExtension):
 
     async def _finish_stream(self, client: SpekoASRClient) -> bool:
         epoch = self._connection_epoch
-        before = self.audio_timeline.get_total_user_audio_duration()
         self._draining_epochs.add(epoch)
         try:
             async with self._swap_lock:
@@ -531,21 +548,44 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         finally:
             self._draining_epochs.discard(epoch)
         self._stream_session = None
-        span = client.lost_span_ms()
-        if isinstance(span, tuple) and span[1] > span[0]:
-            from_ms, to_ms = span
-            position = self._provider_origin_ms + from_ms
-            vendor = self._vendor_audio_duration()
-            end = self.audio_timeline.get_total_user_audio_duration()
-            # Past what any socket got, the span starts in the audio just
-            # recorded as dropped.
-            start = (
-                self._map_start(position)
-                if position <= vendor
-                else before + position - vendor
-            )
-            await self._send_gap(min(start, end), end, from_ms, to_ms)
         return True
+
+    async def _report_lost_audio(
+        self, client: SpekoASRClient, before: int
+    ) -> None:
+        """A closed continuing stream that ended without the Router's
+        session.closed (a drop, a refused or abandoned recovery) reports the
+        audio no final covered as one non-fatal session_gap, under the TEN
+        session it carried. before: the caller's audio position before the
+        close recorded its undelivered audio as dropped. Not after a fatal
+        error: the stream is over, not missing a span."""
+        if self.stopped or self._permanent_error is not None:
+            return
+        span = client.lost_span_ms()
+        if not isinstance(span, tuple) or span[1] <= span[0]:
+            return
+        from_ms, to_ms = span
+        origin = client.origin_ms
+        if type(origin) is not int:
+            origin = self._provider_origin_ms
+        position = origin + from_ms
+        vendor = self._vendor_audio_duration()
+        end = self.audio_timeline.get_total_user_audio_duration()
+        # From where any socket's audio ended on, the span lies in the audio
+        # the close just recorded as dropped.
+        start = (
+            self._map_start(position)
+            if position < vendor
+            else before + position - vendor
+        )
+        metadata = client.report_metadata
+        await self._send_gap(
+            min(start, end),
+            end,
+            from_ms,
+            to_ms,
+            metadata if isinstance(metadata, dict) else None,
+        )
 
     @staticmethod
     def _frame_metadata(frame: AudioFrame) -> dict[str, Any]:
@@ -669,6 +709,13 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                     # Its audio is counted once a socket's write of it
                     # completed (_count_delivered), never while it waits in
                     # the replay log or is in flight.
+                    if self._stream_session != self.session_id:
+                        # Reports about this stream's audio (a gap at its
+                        # close) go under the session it carries.
+                        client.report_metadata = {
+                            **copy.deepcopy(self.metadata or {}),
+                            "session_id": self.session_id,
+                        }
                     self._stream_session = self.session_id
                     try:
                         await client.send_audio(audio)
@@ -798,8 +845,15 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         acknowledged = False
         epoch = self._connection_epoch
         turn_id = self.uuid
+        finalized = (self._finalize_context or {}).get("session_id")
+        # A finalize for an earlier TEN session: that session's stream was
+        # finished at the change, and a commit now would end the current
+        # session's turn instead.
+        stale = finalized is not None and str(finalized) in self._ended_sessions
         try:
             async with self._io_lock:
+                if stale:
+                    return
                 if not self.is_connected():
                     # The finalize ends this turn; its held audio must not be
                     # replayed into a later one.
@@ -838,10 +892,14 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                         else self._vendor_audio_duration()
                     )
                     self._total_audio_bytes = 0
-                    self._final_cursor_ms = max(
-                        self._final_cursor_ms,
-                        self.audio_timeline.get_total_user_audio_duration(),
-                    )
+                    if not (client.continuing is True and self._covered_cursor):
+                        # Finals that say where their audio ends (covered_ms)
+                        # move the cursor themselves: audio after the
+                        # answer's covered_ms is still the next final's.
+                        self._final_cursor_ms = max(
+                            self._final_cursor_ms,
+                            self.audio_timeline.get_total_user_audio_duration(),
+                        )
         except asyncio.CancelledError:
             if not self.stopped:
                 raise
@@ -877,7 +935,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                         await self.send_asr_finalize_end()
                     finally:
                         self.metadata, self.session_id = previous
-                        if self.uuid == turn_id:
+                        if self.uuid == turn_id and not stale:
                             # No final ended the turn (timeout, empty answer,
                             # disconnect or error). The next turn takes a new
                             # result id; a late final keeps this one.
@@ -1034,6 +1092,19 @@ class SpekoASRExtension(AsyncASRBaseExtension):
     ) -> None:
         epoch = self._connection_epoch
         text = str(event.get("text", ""))
+        late = event.get(LATE_COMMIT_CONTEXT)
+        covered = event.get("covered_ms")
+        if final and late is None and type(covered) is int and covered > 0:
+            self._covered_cursor = True
+            if not text.strip():
+                # An empty final still says how far the audio is finalized.
+                with self._audio_in_flight():
+                    self._final_cursor_ms = max(
+                        self._final_cursor_ms,
+                        self.audio_timeline.get_audio_duration_before_time(
+                            self._provider_origin_ms + covered
+                        ),
+                    )
         if not text.strip():
             return
         segments = []
@@ -1046,7 +1117,6 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                 continue
         # Answers a commit whose finalize already ended: it belongs to that
         # turn and leaves the current turn's clock, cursor and finalize alone.
-        late = event.get(LATE_COMMIT_CONTEXT)
         if not isinstance(late, dict):
             late = None
         words: list[ASRWord] = []
@@ -1167,7 +1237,12 @@ class SpekoASRExtension(AsyncASRBaseExtension):
         await self._send_gap(start, end, from_ms, to_ms)
 
     async def _send_gap(
-        self, start: int, end: int, from_ms: int, to_ms: int
+        self,
+        start: int,
+        end: int,
+        from_ms: int,
+        to_ms: int,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         message = (
             "Speko ASR transcript may miss or repeat words in "
@@ -1184,6 +1259,7 @@ class SpekoASRExtension(AsyncASRBaseExtension):
                     code="session_gap",
                     message=f"from_ms={from_ms} to_ms={to_ms}",
                 ),
+                metadata=metadata or {},
             )
         )
 

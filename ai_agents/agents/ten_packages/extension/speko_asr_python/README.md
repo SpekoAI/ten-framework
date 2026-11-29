@@ -140,12 +140,18 @@ A continuation never crosses a TEN `session_id` change. When the frames'
 results, including any still waiting to be reported, are reported under the
 session they belong to, and its replay log goes with it. The new session
 starts a fresh stream with its own result ids and its own
-`max_reconnect_attempts`, and its connection is reported under it. A stream
-that ends without the Router's `session.closed` (one still recovering from a
-drop, or whose socket just closed) reports one non-fatal `session_gap` for the
-audio no final covered; audio a final covered is never reported as a gap. An
-untimed final with `covered_ms`, including the late answer to a timed-out
-commit, ends where that audio ends. On a continuing stream, audio
+`max_reconnect_attempts`, and its connection is reported under it. A finalize
+for a session that has ended commits nothing on the next session's stream. A
+continuing stream that closes without the Router's `session.closed` (one still
+recovering from a drop, whose socket just closed, or whose continuation was
+refused) reports one non-fatal `session_gap`, under the session it carried,
+for the audio no final's `covered_ms` reached. Audio a final covered is never
+reported as a gap or replayed, even when the final arrived before its write
+returned. No gap follows a fatal error. An untimed final with `covered_ms`,
+including the late answer to a timed-out commit, ends where that audio ends,
+and a commit's answer leaves the rest of the audio to the next final. A commit
+the stream ended without answering is not an acknowledgement and reports no
+TTLW. On a continuing stream, audio
 counts as sent (`actual_send`) once a socket's write of it has completed:
 never while it waits in the replay log or is in flight, so the count never
 goes back, and a replay's re-sends count once. A final that arrives before its

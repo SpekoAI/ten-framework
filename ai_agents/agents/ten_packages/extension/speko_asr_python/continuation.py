@@ -3,8 +3,12 @@
 # (https://github.com/SpekoAI/gateway). Changes from the source: the imports
 # below take aiohttp's names, CanonicalEvent, GatewayError and the relay error
 # mapping from continuation_compat (this extension speaks websockets, not
-# aiohttp), and black formatting. Fix the logic upstream first and copy it
-# back here, so the two clients keep the same seam rules.
+# aiohttp), and black formatting. One logic change waits to go upstream: a
+# final's covered_ms may move the replay point over the audio of the write on
+# the wire (_writing_end), not only over audio whose write has returned, since
+# a provider can finalize audio before the write call comes back. Otherwise
+# fix the logic upstream first and copy it back here, so the two clients keep
+# the same seam rules.
 # pylint: skip-file
 """Live STT stream continuation over the relay.
 
@@ -303,6 +307,9 @@ class ContinuingSpeechSession:
         self._commit_ids = ready.get("commit_ids") is True
         self._appended = 0
         self._delivered = 0
+        # End of the audio write on the wire now (0 when none): its audio
+        # may be finalized before the write returns.
+        self._writing_end = 0
         self._trim = 0
         self._exact = True
         # The current session has sent covered_ms.
@@ -405,7 +412,9 @@ class ContinuingSpeechSession:
         self._drop_audio_before(cut)
 
     def _advance(self, position: int, *, exact: bool) -> None:
-        position = self._aligned(min(position, self._delivered))
+        position = self._aligned(
+            min(position, max(self._delivered, self._writing_end))
+        )
         if position > self._trim:
             self._trim = position
             self._drop_audio_before(position)
@@ -451,7 +460,11 @@ class ContinuingSpeechSession:
             return
         try:
             if isinstance(entry, _Audio):
-                await self._bounded(self._ws.send_bytes(entry.data))
+                self._writing_end = entry.end
+                try:
+                    await self._bounded(self._ws.send_bytes(entry.data))
+                finally:
+                    self._writing_end = 0
                 self._delivered = entry.end
             elif entry.commit_id is None:
                 await self._bounded(

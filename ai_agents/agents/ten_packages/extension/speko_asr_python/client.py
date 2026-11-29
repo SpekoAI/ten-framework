@@ -231,7 +231,12 @@ class SpekoASRClient:
         # (covered_ms, or a timed final's end), and whether the Router ended
         # it with session.closed (all audio answered).
         self._finalized_ms = 0
+        self._covered_seen = False
         self._closed_cleanly = False
+        # Set by the owner: where this client's stream starts on its timeline
+        # and the report metadata of the TEN session it carries.
+        self.origin_ms = 0
+        self.report_metadata: dict[str, Any] | None = None
         self._lost_at_close = (0, 0)
         # A continuation dial was refused outright (not an outage).
         self._refused = False
@@ -303,8 +308,14 @@ class SpekoASRClient:
 
     def _note_final(self, data: dict[str, Any]) -> None:
         covered = data.get("covered_ms")
-        if type(covered) is int and covered > 0:
+        if type(covered) is int and covered >= 0:
+            # Once a session sends covered_ms, it alone says how far the
+            # audio is finalized: a segment past it proves nothing.
+            self._covered_seen = True
             self._finalized_ms = max(self._finalized_ms, covered)
+            return
+        if self._covered_seen:
+            return
         for segment in data.get("segments") or []:
             end = segment.get("end_ms") if isinstance(segment, dict) else None
             if type(end) is int:
@@ -522,6 +533,9 @@ class SpekoASRClient:
                     # A 5xx without a Router envelope proves nothing about
                     # the request behind it.
                     raise DialUnknown() from None
+                if not refusal.retryable:
+                    # Refused outright (a 404, say): an answer, not an outage.
+                    self._refused = True
                 raise DialRefused(refusal.code, refusal.retryable) from None
             if isinstance(
                 error,
@@ -809,7 +823,18 @@ class SpekoASRClient:
                 while len(self._early_answers) > MAX_EARLY_ANSWERS:
                     del self._early_answers[next(iter(self._early_answers))]
         if pending is not None and not pending.answered.done():
-            pending.answered.set_result(None)
+            if event.get("commit_failed") and not pending.abandoned:
+                # The stream ended without answering it: no final for the
+                # turn came, so it is no acknowledgement.
+                pending.answered.set_exception(
+                    SpekoCommitTimeout(
+                        "commit_unanswered",
+                        "Speko ASR stream ended before answering the commit",
+                        retryable=True,
+                    )
+                )
+            else:
+                pending.answered.set_result(None)
 
     async def _end(self, error: "SpekoRouterError | None") -> None:
         self._ready = False
