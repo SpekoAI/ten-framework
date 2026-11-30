@@ -25,7 +25,11 @@ A configurable voice assistant with real-time conversation capabilities using Ag
    - `GRADIUM_API_KEY` for `voice_assistant_gradium`
    - `XAI_API_KEY` for `voice_assistant_xai_tts` or `voice_assistant_xai_full`
 
-5. **Optional Jev routing graph**: `voice_assistant_jev_router` needs
+5. **Speko graph**: `voice_assistant_speko` runs STT, LLM and TTS through the
+   Speko Router (`https://router.speko.dev`) with one `SPEKO_API_KEY`; no
+   other provider keys are needed.
+
+6. **Optional Jev routing graph**: `voice_assistant_jev_router` needs
    `TYPESAFE_API_KEY` and `DEEPSEEK_API_KEY`. Both routes use `deepseek-flash`:
    simple conversation runs without thinking, while complex requests enable
    thinking. It also needs the same Deepgram and ElevenLabs keys
@@ -81,6 +85,9 @@ GRADIUM_API_KEY=your_gradium_api_key_here
 # xAI (required for xAI speech-to-text and/or text-to-speech graphs)
 XAI_API_KEY=your_xai_api_key_here
 
+# Speko (one key for STT, LLM and TTS in voice_assistant_speko)
+SPEKO_API_KEY=your_speko_api_key_here
+
 # Optional
 WEATHERAPI_API_KEY=your_weather_api_key_here
 ```
@@ -121,6 +128,7 @@ Available graph names:
 - `voice_assistant_xai_asr` - xAI STT + OpenAI-compatible LLM + ElevenLabs TTS
 - `voice_assistant_xai_tts` - Deepgram STT + OpenAI-compatible LLM + xAI TTS
 - `voice_assistant_xai_full` - xAI STT + OpenAI-compatible LLM + xAI TTS
+- `voice_assistant_speko` - Speko STT + Speko LLM + Speko TTS (one Speko key)
 - `voice_assistant_jev_router` - Deepgram STT + Jev thinking-mode routing +
   DeepSeek Flash chatbot + ElevenLabs TTS
 
@@ -130,6 +138,7 @@ Examples:
 http://localhost:3000/?graph=voice_assistant_xai_full
 https://ten-demo.agora.io/?graph=voice_assistant_xai_full
 http://localhost:3000/?graph=voice_assistant_jev_router
+http://localhost:3000/?graph=voice_assistant_speko
 ```
 
 The Jev graph is opt-in; the default `voice_assistant` graph is unchanged.

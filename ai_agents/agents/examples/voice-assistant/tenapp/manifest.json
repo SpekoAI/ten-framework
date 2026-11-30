@@ -188,6 +188,15 @@
     },
     {
       "path": "../../../ten_packages/extension/fish_asr_python"
+    },
+    {
+      "path": "../../../ten_packages/extension/speko_asr_python"
+    },
+    {
+      "path": "../../../ten_packages/extension/speko_llm2_python"
+    },
+    {
+      "path": "../../../ten_packages/extension/speko_tts2_python"
     }
   ],
   "scripts": {
